@@ -1,0 +1,140 @@
+:root {
+  --bg: #0f1218; --surface: #181d27; --surface-2: #222938; --border: #2c3547;
+  --text: #e8ecf4; --muted: #8e99b0;
+  --accent: #f0a04b; --accent-contrast: #1a1205;
+  --ok: #3ecf8e; --warn: #f5c542; --bad: #ef5f5f;
+  --radius: 16px; --shadow: 0 6px 24px rgba(0,0,0,.35);
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color-scheme: dark;
+}
+[data-theme="light"] {
+  --bg: #f4f1ec; --surface: #ffffff; --surface-2: #ece7df; --border: #d9d1c4;
+  --text: #1d2230; --muted: #667089; --accent: #c2661a; --accent-contrast: #fff;
+  --shadow: 0 6px 20px rgba(60,40,10,.12);
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--font); line-height: 1.4; }
+.app { max-width: 1000px; margin: 0 auto; padding: 16px; }
+.app__header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }
+.app__title { margin: 0; font-size: 1.6rem; letter-spacing: .02em; }
+.app__subtitle { margin: 0; color: var(--muted); font-size: .9rem; }
+.app__tools { display: flex; gap: 8px; align-items: center; }
+
+.badge { padding: 4px 12px; border-radius: 999px; font-size: .8rem; background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
+.badge[data-state="on"] { color: var(--ok); border-color: var(--ok); }
+.badge[data-state="error"] { color: var(--bad); border-color: var(--bad); }
+
+.btn { font: inherit; cursor: pointer; border: 1px solid transparent; border-radius: 12px; padding: 10px 18px; transition: transform .1s, opacity .2s; }
+.btn:active { transform: scale(.97); }
+.btn:disabled { opacity: .6; cursor: wait; }
+.btn:focus-visible, .input:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.btn--primary { background: var(--accent); color: var(--accent-contrast); font-weight: 700; }
+.btn--secondary { background: var(--surface-2); color: var(--text); border-color: var(--border); }
+.btn--ghost { background: transparent; color: var(--muted); border-color: var(--border); }
+.btn--hero { font-size: 1.4rem; padding: 22px 44px; border-radius: 999px; box-shadow: 0 0 0 0 var(--accent); animation: pulse 2s infinite; }
+.hero--compact .btn--hero { font-size: 1rem; padding: 10px 24px; animation: none; box-shadow: none; }
+@keyframes pulse { 70% { box-shadow: 0 0 0 20px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+@media (prefers-reduced-motion: reduce) { .btn--hero { animation: none; } }
+
+.hero { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 40px 16px; text-align: center; }
+.hero--compact { padding: 8px 16px 16px; }
+.hero__hint { margin: 0; color: var(--muted); max-width: 40ch; }
+
+.grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; box-shadow: var(--shadow); }
+.card__title { margin: 0 0 8px; font-size: .85rem; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+body:not(.is-listening) .tuner, body:not(.is-listening) .fretboard { opacity: .6; }
+
+/* Notenhistorie */
+.history { grid-column: 1 / -1; }
+.history__empty { margin: 0; color: var(--muted); font-size: .9rem; }
+.history__list { list-style: none; margin: 0; padding: 0 0 6px; display: flex; gap: 8px; overflow-x: auto; }
+.chip { flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; min-width: 76px; padding: 8px 12px; border-radius: 12px; background: var(--surface-2); border: 2px solid var(--border); }
+.chip__note { font-size: 1.3rem; font-weight: 800; }
+.chip__meta { font-size: .72rem; color: var(--muted); min-height: 1em; }
+.chip__cents { font-size: .78rem; font-weight: 600; }
+.chip--ok { border-color: var(--ok); } .chip--ok .chip__cents { color: var(--ok); }
+.chip--warn { border-color: var(--warn); } .chip--warn .chip__cents { color: var(--warn); }
+.chip--bad { border-color: var(--bad); } .chip--bad .chip__cents { color: var(--bad); }
+
+/* Tuner */
+.tuner { text-align: center; }
+.tuner__svg { width: 100%; max-width: 360px; }
+.tuner__tick { stroke: var(--muted); stroke-width: 2; }
+.tuner__tick--center { stroke: var(--ok); stroke-width: 3; }
+.tuner__needle { stroke: var(--text); stroke-width: 3; stroke-linecap: round; transition: transform .12s ease-out; }
+.tuner__hub { fill: var(--text); }
+.tuner__note { font-size: 3.4rem; font-weight: 800; line-height: 1; }
+.tuner__status { font-weight: 600; margin-top: 4px; }
+.tuner__detail { color: var(--muted); font-size: .9rem; min-height: 1.4em; }
+.tuner[data-state="ok"] .tuner__note, .tuner[data-state="ok"] .tuner__status { color: var(--ok); }
+.tuner[data-state="low"] .tuner__status, .tuner[data-state="high"] .tuner__status { color: var(--warn); }
+.tuner[data-state="idle"] .tuner__note { color: var(--muted); }
+
+/* Fretboard */
+.fb__svg { width: 100%; max-height: 360px; }
+.fb__board { fill: var(--surface-2); rx: 8; }
+.fb__nut { stroke: var(--text); stroke-width: 5; }
+.fb__pos { stroke: var(--border); stroke-width: 2; }
+.fb__string { stroke: var(--muted); stroke-width: 2.5; }
+.fb__string.is-active { stroke: var(--accent); stroke-width: 4; }
+.fb__dot { fill: var(--accent); stroke: var(--text); stroke-width: 2; }
+.fb__dot.is-open { fill: transparent; stroke: var(--accent); stroke-width: 3; }
+.fb__dottext { fill: var(--accent-contrast); font-size: 12px; font-weight: 700; pointer-events: none; }
+.fb__target { fill: none; stroke: var(--ok); stroke-width: 3; stroke-dasharray: 4 3; }
+.fb__info { text-align: center; color: var(--muted); min-height: 1.4em; font-size: .9rem; }
+
+/* Lesson */
+.lesson__note { font-size: 2.6rem; font-weight: 800; }
+.lesson__meta { color: var(--muted); font-size: .9rem; }
+.lesson__feedback { margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: var(--surface-2); }
+.lesson__feedback[data-state="ok"] { background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--ok); }
+.lesson__feedback[data-state="bad"] { background: color-mix(in srgb, var(--bad) 20%, transparent); color: var(--bad); }
+
+/* Transport */
+.transport { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; grid-column: 1 / -1; }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: .8rem; color: var(--muted); }
+.input { font: inherit; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); }
+.transport__progress { color: var(--muted); font-size: .9rem; align-self: center; }
+
+/* Paket-Export/-Import */
+.pkg__actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.pkg__status { margin: 0; min-height: 1.4em; font-size: .9rem; color: var(--muted); }
+.pkg__status[data-state="ok"] { color: var(--ok); }
+.pkg__status[data-state="error"] { color: var(--bad); }
+.lesson__exercise { color: var(--muted); font-size: .95rem; }
+/* Echtes SVG-Notensystem (Notenhistorie) */
+.history { grid-column: 1 / -1; }
+.history__toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+.history__title { margin: 0; }
+.history__controls { display: flex; flex-wrap: wrap; gap: 6px; }
+.btn--xs { padding: 4px 10px; font-size: .78rem; border-radius: 8px; }
+.btn--xs.is-active { background: var(--accent); color: var(--accent-contrast); border-color: var(--accent); font-weight: 700; }
+
+.history__staff-wrap { width: 100%; overflow-x: auto; background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 6px 8px 2px; }
+.history__empty { margin: 8px 0 0; color: var(--muted); font-size: .88rem; text-align: center; }
+
+.staff__svg { display: block; width: 100%; min-width: 680px; height: auto; max-height: 210px; }
+.staff__line { stroke: var(--muted); stroke-width: 1.3; opacity: .55; }
+.staff__barline { stroke: var(--muted); stroke-width: 2; opacity: .75; }
+.staff__ledger { stroke: var(--text); stroke-width: 1.8; opacity: .85; }
+.staff__clef { fill: var(--text); user-select: none; font-family: "Bravura", "Noto Music", "Segoe UI Symbol", "Apple Symbols", serif; }
+.staff__clef--bass { font-size: 54px; }
+.staff__clef--treble { font-size: 68px; }
+
+.staff__head { fill: var(--text); transition: fill .15s; }
+.staff__stem { stroke: var(--text); stroke-width: 2; }
+.staff__accidental { fill: var(--text); font-size: 20px; font-weight: 700; font-family: "Segoe UI Symbol", "Apple Symbols", serif; }
+.staff__finger { fill: var(--accent); font-size: 12px; font-weight: 700; }
+.staff__label { fill: var(--text); font-size: 12px; font-weight: 700; }
+.staff__cents { fill: var(--muted); font-size: 10.5px; font-weight: 600; }
+
+.staff__note--ok .staff__head { fill: var(--ok); }
+.staff__note--ok .staff__cents { fill: var(--ok); }
+.staff__note--warn .staff__head { fill: var(--warn); }
+.staff__note--warn .staff__cents { fill: var(--warn); }
+.staff__note--bad .staff__head { fill: var(--bad); }
+.staff__note--bad .staff__cents { fill: var(--bad); }
+.staff__note.is-latest .staff__head { stroke: var(--text); stroke-width: 1.8; }
+

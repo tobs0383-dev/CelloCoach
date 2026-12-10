@@ -1,0 +1,25 @@
+src/
+├── core/
+│   └── appState.js                 # Zentraler Event-Bus (EVENTS.PITCH_FRAME, INSTRUMENT_NOTE, AUDIO_STATE, LESSON_TARGET/FEEDBACK)
+│
+├── lang/
+│   └── de.js                       # Deutsche UI-Texte
+│
+├── shared/
+│   ├── contracts.js                # JSDoc-Typen (PitchFrame, AudioState, InstrumentNote)
+│   └── audio/
+│       ├── pitchEngine.js          # Web-Audio-Pipeline (Mikrofon, Gain, Highpass, Low-Shelf, Lowpass, Worklet-Anbindung, Kalibrierung)
+│       ├── pitchProcessor.worklet.js # AudioWorklet: YIN-Pitch, RMS, Onset, Spectral Centroid, Harmonic & High-Harmonic Ratio
+│       └── filterPresets.js        # Allgemeine Raum-/Mikrofon-Presets (celloStandard, laptopMic, noisyRoom, studioInterface, rawBypass)
+│
+├── instruments/
+│   └── cello/
+│       ├── celloProfile.js         # Cello-Profil, Saiten-Kalibrierung (computeStringCalibration) & Analyzer (PitchFrame -> InstrumentNote)
+│       ├── fingerboard.js          # Griffbrettmodell (OPEN_STRINGS 1=A3..4=C2, Lagen 1–7, Finger 1–4, chooseFingering, isOpenAmbiguous)
+│       ├── filterPresets.js        # Cello-spezifische Presets (acoustic, ecello, CELLO_DEFAULT_A4 = 442)
+│       └── timbre.js               # Leere Saite vs. 4. Finger (TimbreClassifier, timbreScore mit harmonicRatio, highHarmonicRatio, Centroid)
+│
+└── ui/ (bzw. Komponenten-Ordner)
+    ├── dom.js                      # DOM-Helper (h, s)
+    ├── tunerGauge.js               # Stimmgerät-Nadel + 4 anlernbare Hinter-dem-Steg-Transport-Buttons (Play, Rec, Stop, Undo)
+    └── initLastPlayedExport.js     # Session-Recorder mit Ringpuffer (WAV- & JSON-Export ohne Stillepausen)

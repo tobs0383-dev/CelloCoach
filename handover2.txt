@@ -1,0 +1,24 @@
+Wir arbeiten gemeinsam an der Klangerkennung und Steuerung meiner Web-App CelloCoach (u. a. für ein E-Cello mit Shadow-Piezo). Hier ist der aktuelle Stand:
+
+1. Bereits erledigt & funktioniert
+
+• Audio-Export mit Ringpuffer: Stillepausen werden sauber herausgeschnitten (WAV + JSON-Export).
+• Pitch-Erkennung (pitchEngine.js, pitchProcessor.worklet.js, instruments/cello/filterPresets.js):
+	• minFreq auf 61 Hz erhöht (blockt Subharmonische wie A1/B1 unterhalb von C2).
+	• hpFreq auf 54 Hz (akustisch) / 56 Hz (E-Cello) angehoben.
+	• subharmonicTolerance von 2.5 auf 1.5 gesenkt und Erstansatz-Prüfung (isFresh) auf 4*tau, 3*tau, 2*tau erweitert (gegen Oktavsprünge wie G3 → G5).
+	• Frequenzbereich (maxFreq / lpFreq) für hohe Obertöne und Hinter-dem-Steg-Töne geöffnet.
+• Hands-Free-Steuerung „Hinter dem Steg“ (tunerGauge.js):
+	• 4 anlernbare Buttons am unteren Rand des Stimmgeräts (Play = C, Rec = G, Stop = D, Undo = A) mit localStorage-Speicherung und Aufleuchten bei Erkennung. Das funktioniert bereits zuverlässig.
+
+2. Aktueller nächster Schritt (direkt hier weitermachen)
+
+• Timbre-Kalibrierung („Zwillinge“): Ich lade dir jetzt Aufnahmen (WAV/JSON) der „Zwillinge“ hoch (gegriffener 4. Finger vs. gleiche Tonhöhe als Leersaite, z. B. G auf der C-Saite vs. leere G-Saite). Ziel ist es, timbre.js (harmonicRatio, highHarmonicRatio, spectralCentroid) gezielt auf mein E-Cello einzustellen.
+
+3. Weitere offene Punkte für danach
+
+• Export-Bug (initLastPlayedExport.js): stringName ist invertiert/verschoben (OPEN_STRINGS ist 1-basiert von hoch nach tief: 1=A3 bis 4=C2, der Exporter nutzt 0-basiert tief→hoch).
+• highHarmonicRatio im Export: War im JSON-Export bisher immer 0 (vermutlich noch nicht vom PitchFrame bis in den Exporter durchgereicht).
+• Kammerton-Mismatch: CELLO_DEFAULT_A4 ist 442 Hz, im Export stand a4Hz: 440.
+• Piezo-Störgeräusch-Filter: Kurze, instabile Rumpel-Signale beim Bewegen des E-Cellos (65–72 Hz, 80–250 ms) noch besser von echten Tönen trennen.
+• Transport-Anbindung: Die 4 Hinter-dem-Steg-Buttons später mit den globalen Transportfunktionen (play, record, stop, undo) verbinden.

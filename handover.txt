@@ -1,0 +1,31 @@
+# Projekt-Übergabe: CelloCoach 2.0 (Stand: Laufendes Cello-MVP)
+
+Wir entwickeln gemeinsam **CelloCoach 2.0** lokal unter `c:\cellocoach` (getestet über `http://localhost:8080`, z. B. `python -m http.server 8080`).
+
+## 1. Harte Architektur-Regeln
+- **Tech-Stack:** Reines Vanilla JavaScript (ES2022+) mit nativen ES-Modulen, **Zero-Build** (kein Vite/Webpack/NPM-Bundler).
+- **Import-Pflicht:** Alle relativen ES-Modul-Importe müssen zwingend auf `.js` enden.
+- **i18n:** Keine hartcodierten UI-Texte im Code – alle deutschen Strings liegen zentral in `lang/de.js` (`export default { ... }`).
+- **W3C-SVG-Hinweis im Chat:** `SVG_NS` immer kürzungssicher als `['http:', '', 'www.w3.org', '2000', 'svg'].join('/')` schreiben!
+- **Workflow / Quota-Schutz:** Wir arbeiten hybrid! Um mein Antigravity-Kontingent (v2.38) zu schonen, lade ich dir zu ändernde Einzeldateien direkt hier im Chat hoch und du gibst mir fertigen, kopierbaren Modul-Code zurück (oder kurze Einzel-Prompts für Gemini statt Multi-Agenten-Schwärmen auf Claude).
+
+## 2. Aktuelle Ordner- & Modulstruktur (Fertig & verdrahtet)
+- `index.html` -> lädt `./ui/theme.css` und `./core/main.js`
+- `AGENTS.md` & `.agents/agents/` (`direktor.md`, `audio-dsp.md`, `sound-output.md`, `cello-experte.md`, `ui-design.md`, `didaktik-zip.md`)
+- `shared/contracts.js` -> Zentrale JSDoc-Verträge (`PitchFrame`, `InstrumentNote`, `LessonTarget`) & `EVENTS` (`PITCH_FRAME`, `INSTRUMENT_NOTE`, `LESSON_TARGET`, `AUDIO_STATE`, `LESSON_FEEDBACK`)
+- `core/appState.js` -> Event-Bus auf Basis von `EventTarget` (`emit`, `on`)
+- `core/main.js` -> System-Integration, Instrumenten-Registry, Audio-Session-Start/Stop, `controls`-Objekt
+- `core/lessonEngine.js` -> Übungssteuerung & 3 Cello-Startübungen
+- `shared/audio/pitchEngine.js` & `pitchProcessor.worklet.js` -> YIN-Pitch-Detection, RMS, Onset, Oberton-Spektrum (`spectralCentroid`, `harmonicRatio`)
+- `sound/index.js`, `sound/soundOutput.js`, `sound/metronome.js` -> Web-Audio-Synthese, Referenzton, Feedback-Pling, Metronom
+- `instruments/cello/` (`celloProfile.js`, `fingerboard.js`, `timbre.js`) -> Cello-Saiten C2-A3, Lagen 1-7, Timbre-Vergleich (leere Saite vs. 4. Finger)
+- `shared/io/zipManager.js` -> Serverloser Lehrer-Schüler-Austausch per ZIP
+- `ui/` -> `theme.css`, `appView.js` sowie `ui/components/` (`dom.js`, `tunerGauge.js`, `fretboardView.js`, `transportBar.js`, `packageIo.js`, `noteHistory.js` als echtes 5-Linien-SVG-Notensystem mit Bass-/Violinschlüssel)
+- `audioEngine.js` -> Alte monolithische Referenz-Datei aus einem früheren Prototyp mit wertvollem Praxis-DSP-Know-how.
+
+## 3. Offene / Nächste Aufgaben
+1. Prüfen, was beim letzten Antigravity-Quota-Abbruch aus `audioEngine.js` schon in `pitchEngine.js`, `soundOutput.js` / `sound/index.js` (Einzel-Pling bei `2093->2637 Hz` nur bei Treffer, Stille bei Intonationsabweichung!) und `celloProfile.js` übernommen wurde – und den Rest hier im Chat sauber fertigstellen.
+2. Weitere Features / Feinschliff im UI & Übungsmodus (z. B. Mikrofon-Kalibrierungs-Dialog, Übungsauswahl).
+3. Modulare Erweiterung um `instruments/guitar/guitarProfile.js` und `instruments/piano/pianoProfile.js`.
+
+Sag mir kurz, welche Datei(en) aus `c:\cellocoach` ich dir als Erstes hochladen soll, um mit Punkt 1 weiterzumachen!

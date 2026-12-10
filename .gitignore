@@ -1,0 +1,14 @@
+# Große Audio-Exporte & lokale Testdaten (optional auskommentieren, falls gewollt)
+*.wav
+*.mp3
+*.ogg
+
+# Betriebssystem & Editor-Dateien
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Temporäre Logs
+*.log
