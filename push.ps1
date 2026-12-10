@@ -1,5 +1,5 @@
 # push.ps1 - Automatischer Git-Upload fuer CelloCoach
-$RepoUrl = "https://github.com"
+$RepoUrl = @('https:', '', 'github.com', 'tobs0383-dev', 'CelloCoach.git') -join '/'
 
 Set-Location -Path $PSScriptRoot
 
