@@ -4,31 +4,43 @@ const STORAGE_KEY = 'cellocoach:windowGrid.v1';
 const TOTAL_SLOTS = 6;
 const DRAG_THRESHOLD_PX = 8;
 
+function injectWindowGridFixes() {
+  if (typeof document === 'undefined' || document.getElementById('wgrid-popup-fix')) return;
+  const style = document.createElement('style');
+  style.id = 'wgrid-popup-fix';
+  style.textContent = `
+    /* Erlaubt Dropdown-Menüs (z. B. Import / Export in der Titelleiste), über den Fensterrahmen hinauszuragen */
+    .win { overflow: visible !important; }
+    .win__bar { border-radius: var(--radius) var(--radius) 0 0; position: relative; z-index: 15; }
+    .win__body { border-radius: 0 0 var(--radius) var(--radius); }
+
+    /* Verhindert, dass Menü-Einträge innerhalb von Dropdowns durch generische .win__bar button-Regeln geschrumpft oder sichtbar gezwungen werden */
+    .win__tools [hidden],
+    .win__bar [hidden] {
+      display: none !important;
+    }
+    .win__tools div div button,
+    .win__tools [role="menu"] button,
+    .win__tools ul button {
+      height: auto !important;
+      padding: 6px 10px !important;
+      font-size: .78rem !important;
+      display: flex !important;
+      width: 100%;
+      justify-content: space-between;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
 /**
  * 6-Zellen-Tiling-Window-Manager mit Touch-/Pointer-Drag-&-Drop,
  * automatischem Breiten-Wachstum (Auto-Expand), Drop-to-Split,
  * Orientierungs-Umschaltung (3x2 Querformat / 2x3 Hochformat) und Minimier-Dock.
- *
- * @param {{
- *   windows: Array<{
- *     id: string,
- *     title: string,
- *     el: HTMLElement,
- *     headerTools?: HTMLElement | HTMLElement[] | null,
- *     canExpand?: boolean,
- *     onSpanChange?: (span: 1 | 2 | 3) => void,
- *     defaultMinimized?: boolean
- *   }>,
- *   defaultSlots?: Array<string | null>,
- *   labels?: {
- *     minimize?: string,
- *     restore?: string,
- *     emptySlot?: string,
- *     dockLabel?: string
- *   }
- * }} config
  */
 export function createWindowGrid(config = {}) {
+  injectWindowGridFixes();
+
   const {
     windows = [],
     defaultSlots = ['tuner', 'lesson', 'fretboard', 'history', null, null],
@@ -44,7 +56,7 @@ export function createWindowGrid(config = {}) {
   const winMap = new Map();
 
   for (const w of windows) {
-    const toolsWrap = h('div', { class: 'win__tools' });
+    const toolsWrap = h('div', { class: 'win__tools', 'data-no-drag': 'true' });
     if (w.headerTools) {
       const toolList = Array.isArray(w.headerTools) ? w.headerTools : [w.headerTools];
       toolList.forEach((t) => { if (t) toolsWrap.append(t); });
@@ -58,19 +70,19 @@ export function createWindowGrid(config = {}) {
     }, '–');
 
     const titleText = h('span', { class: 'win__title' }, w.title);
+    const barLeft = h('div', { class: 'win__bar-left' },
+      h('span', { class: 'win__grip', 'aria-hidden': 'true' }, '⋮⋮'),
+      titleText
+    );
+    const barRight = h('div', { class: 'win__bar-right', 'data-no-drag': 'true' },
+      toolsWrap,
+      minBtn
+    );
+
     const titlebar = h('div', {
       class: 'win__bar',
       'data-win-drag': w.id
-    },
-      h('div', { class: 'win__bar-left' },
-        h('span', { class: 'win__grip', 'aria-hidden': 'true' }, '⋮⋮'),
-        titleText
-      ),
-      h('div', { class: 'win__bar-right' },
-        toolsWrap,
-        minBtn
-      )
-    );
+    }, barLeft, barRight);
 
     const body = h('div', { class: 'win__body' }, w.el);
     const frame = h('article', {
@@ -89,9 +101,44 @@ export function createWindowGrid(config = {}) {
       canExpand: Boolean(w.canExpand),
       frame,
       titlebar,
+      barLeft,
+      barRight,
       titleText,
+      toolsWrap,
       currentSpan: 0
     });
+  }
+
+  // Wichtig: NUR die obersten Wurzel-Container (z. B. den Import/Export-Wrapper neben .win__title)
+  // als Ganzes nach rechts in toolsWrap verschieben - NIEMALS verschachtelte Dropdown-Buttons einzeln herauslösen!
+  const historyWin = winMap.get('history');
+  let historyHeaderObserver = null;
+  if (historyWin && typeof MutationObserver !== 'undefined') {
+    const relocateTopLevelInjectedGroups = () => {
+      const topInjected = [];
+      for (const child of Array.from(historyWin.barLeft.children)) {
+        if (!child.classList.contains('win__grip') && !child.classList.contains('win__title')) {
+          topInjected.push(child);
+        }
+      }
+      for (const child of Array.from(historyWin.titlebar.children)) {
+        if (child !== historyWin.barLeft && child !== historyWin.barRight) {
+          topInjected.push(child);
+        }
+      }
+      if (topInjected.length > 0) {
+        // In Originalreihenfolge links vor die Schlüssel-Buttons (𝄢 𝄞 A ✕) setzen
+        const anchor = historyWin.toolsWrap.firstChild;
+        for (const node of topInjected) {
+          node.setAttribute('data-no-drag', 'true');
+          historyWin.toolsWrap.insertBefore(node, anchor);
+        }
+      }
+    };
+    relocateTopLevelInjectedGroups();
+    historyHeaderObserver = new MutationObserver(relocateTopLevelInjectedGroups);
+    historyHeaderObserver.observe(historyWin.titlebar, { childList: true });
+    historyHeaderObserver.observe(historyWin.barLeft, { childList: true });
   }
 
   // --- Layout-Status (6 logische Slots + Minimiert-Liste) ---
@@ -138,7 +185,6 @@ export function createWindowGrid(config = {}) {
       minimized = [];
     }
 
-    // Alle noch nicht zugewiesenen Fenster einsortieren
     for (const [id, def] of winMap.entries()) {
       if (placed.has(id)) continue;
       if (def.defaultMinimized) {
@@ -162,7 +208,6 @@ export function createWindowGrid(config = {}) {
     } catch {}
   }
 
-  // --- Orientierung: Querformat = 3 Spalten (3x2), Hochformat = 2 Spalten (2x3) ---
   const mqPortrait = typeof window !== 'undefined' && window.matchMedia
     ? window.matchMedia('(orientation: portrait)')
     : null;
@@ -185,15 +230,9 @@ export function createWindowGrid(config = {}) {
     'aria-label': lblDock
   }, dockListEl);
 
-  /**
-   * Berechnet Belegung, Spans (Auto-Expand nach rechts) und freie Drop-Zellen.
-   * Nur Fenster mit canExpand=true dehnen sich über rechts angrenzende null-Slots derselben Zeile aus.
-   */
   function computeCells(currentCols) {
     const rows = TOTAL_SLOTS / currentCols;
-    /** @type {Array<{ type: 'window'|'empty', slotIndex: number, row: number, col: number, span: number, winId?: string }>} */
     const cells = [];
-    /** @type {Array<{ type: 'window'|'covered'|'empty', winId: string|null, ownerSlot: number }>} */
     const slotMeta = new Array(TOTAL_SLOTS);
 
     for (let r = 0; r < rows; r++) {
@@ -242,6 +281,21 @@ export function createWindowGrid(config = {}) {
 
   let latestSlotMeta = [];
 
+  function syncChildrenPreservingDom(container, desiredNodes) {
+    const desiredSet = new Set(desiredNodes);
+    for (const child of Array.from(container.children)) {
+      if (!desiredSet.has(child)) {
+        container.removeChild(child);
+      }
+    }
+    desiredNodes.forEach((node, idx) => {
+      const currentAtIdx = container.children[idx];
+      if (currentAtIdx !== node) {
+        container.insertBefore(node, currentAtIdx || null);
+      }
+    });
+  }
+
   function render() {
     cols = getCols();
     gridEl.dataset.cols = String(cols);
@@ -281,13 +335,12 @@ export function createWindowGrid(config = {}) {
       }
     }
 
-    gridEl.replaceChildren(...gridChildren);
+    syncChildrenPreservingDom(gridEl, gridChildren);
 
-    // Minimier-Dock aktualisieren
     const dockChips = minimized.map((id) => {
       const win = winMap.get(id);
       if (!win) return null;
-      const chip = h('button', {
+      return h('button', {
         type: 'button',
         class: 'wdock__chip',
         'data-dock-win': id,
@@ -296,35 +349,22 @@ export function createWindowGrid(config = {}) {
         h('span', { class: 'wdock__chip-icon', 'aria-hidden': 'true' }, '▢'),
         h('span', { class: 'wdock__chip-label' }, win.title)
       );
-      return chip;
     }).filter(Boolean);
 
     dockListEl.replaceChildren(...dockChips);
     dockEl.hidden = dockChips.length === 0;
   }
 
-  // --- Fenster-Aktionen: Minimieren, Wiederherstellen, Drop / Swap / Split ---
-
   function minimizeWindow(winId) {
     const idx = slots.indexOf(winId);
-    if (idx !== -1) {
-      slots[idx] = null;
-    }
-    if (!minimized.includes(winId)) {
-      minimized.push(winId);
-    }
+    if (idx !== -1) slots[idx] = null;
+    if (!minimized.includes(winId)) minimized.push(winId);
     const win = winMap.get(winId);
     if (win) win.currentSpan = 0;
     saveState();
     render();
   }
 
-  /**
-   * Stellt ein minimiertes Fenster wieder her:
-   * 1. Bevorzugt einen Slot, der weder belegt noch von einem expandierten Fenster überdeckt ist.
-   * 2. Falls alle Zellen optisch belegt sind (durch ein 2x/3x-Fenster), wird der am weitesten
-   *    rechts liegende null-Slot genutzt -> teilt das breite Fenster automatisch von rechts auf!
-   */
   function restoreWindow(winId, explicitSlot = null) {
     if (!winMap.has(winId)) return;
 
@@ -334,11 +374,8 @@ export function createWindowGrid(config = {}) {
     }
 
     const { slotMeta } = computeCells(getCols());
-
-    // 1. Echte sichtbare freie Zelle suchen
     let targetSlot = slotMeta.findIndex((m) => m.type === 'empty');
 
-    // 2. Sonst von rechts her eine überdeckte Zelle eines 2x/3x-Fensters splitten
     if (targetSlot === -1) {
       for (let i = TOTAL_SLOTS - 1; i >= 0; i--) {
         if (slots[i] === null) {
@@ -349,7 +386,6 @@ export function createWindowGrid(config = {}) {
     }
 
     if (targetSlot === -1) {
-      // Alle 6 Slots mit 6 Fenstern belegt -> tausche mit letztem Slot
       const displaced = slots[TOTAL_SLOTS - 1];
       minimized = minimized.filter((id) => id !== winId);
       if (displaced && displaced !== winId) minimized.push(displaced);
@@ -363,14 +399,6 @@ export function createWindowGrid(config = {}) {
     render();
   }
 
-  /**
-   * Legt ein gezogenes Fenster (aus dem Grid oder aus dem Dock) auf targetSlot (0..5) ab:
-   * - Ist targetSlot leer (oder von einem 2x/3x-Fenster mitbelegt -> slots[targetSlot] === null):
-   *   Fenster wandert genau in targetSlot; ein breites Nachbarfenster links schrumpft automatisch!
-   * - Liegt das gezogene breite Fenster selbst auf ownerSlot und wird auf eine seiner eigenen
-   *   rechts mitbelegten Zellen gezogen, rückt es nach rechts auf targetSlot.
-   * - Ist targetSlot mit einem anderen 1x/Anker-Fenster belegt: Swap (oder Verdrängung ins Dock, falls Quelle Dock war).
-   */
   function dropWindowAtSlot(winId, targetSlot) {
     if (!winMap.has(winId) || targetSlot < 0 || targetSlot >= TOTAL_SLOTS) return;
 
@@ -380,23 +408,18 @@ export function createWindowGrid(config = {}) {
     const occupant = slots[targetSlot];
 
     if (fromSlot !== -1) {
-      // Quelle war im Grid
       if (occupant === null) {
-        // Freier Slot oder mitbelegte Zelle eines breiten Fensters (Drop-to-Split!)
         slots[fromSlot] = null;
         slots[targetSlot] = winId;
       } else {
-        // Belegter Anker-Slot -> Plätze tauschen (Swap)
         slots[fromSlot] = occupant;
         slots[targetSlot] = winId;
       }
     } else {
-      // Quelle war im Minimier-Dock
       minimized = minimized.filter((id) => id !== winId);
       if (occupant === null) {
         slots[targetSlot] = winId;
       } else {
-        // Zielslot war direkt belegt: falls irgendwo ein null-Slot frei ist, occupant dorthin oder ins Dock
         const freeIdx = slots.indexOf(null);
         if (freeIdx !== -1) {
           slots[freeIdx] = occupant;
@@ -412,8 +435,6 @@ export function createWindowGrid(config = {}) {
     saveState();
     render();
   }
-
-  // --- Geometrische Zielzellen-Berechnung (unterstützt auch Drop mitten in ein 2x/3x-Fenster!) ---
 
   function resolveTargetSlotAtPoint(clientX, clientY) {
     const rect = gridEl.getBoundingClientRect();
@@ -435,8 +456,6 @@ export function createWindowGrid(config = {}) {
     const row = Math.min(currentRows - 1, Math.floor((relY / Math.max(1, rect.height)) * currentRows));
     return row * currentCols + col;
   }
-
-  // --- Touch- & Maus-Pointer-Drag-&-Drop (inkl. visuellem Drop-Indikator) ---
 
   const dropIndicator = h('div', { class: 'wgrid__drop-indicator', hidden: true });
   let dragState = null;
@@ -480,8 +499,7 @@ export function createWindowGrid(config = {}) {
   function onPointerDown(e) {
     if (e.button != null && e.button !== 0) return;
 
-    // Interaktive Buttons/Controls innerhalb der Titelleiste (z. B. Minimieren, Bass/Violin) nicht als Drag starten
-    const interactive = e.target.closest('button, input, select, a, [data-no-drag]');
+    const interactive = e.target.closest('button, input, select, label, a, [role="button"], [data-no-drag]');
     const dockChip = e.target.closest('[data-dock-win]');
     const titleBar = e.target.closest('[data-win-drag]');
 
@@ -512,11 +530,6 @@ export function createWindowGrid(config = {}) {
       ghost: null,
       hoverSlot: null
     };
-
-    if (sourceType === 'grid') {
-      // Verhindert Textselektion / Scroll-Bounce auf der Fenster-Titelleiste unter iOS
-      e.preventDefault();
-    }
   }
 
   function onPointerMove(e) {
@@ -560,7 +573,6 @@ export function createWindowGrid(config = {}) {
         dropWindowAtSlot(state.winId, state.hoverSlot);
       }
     } else if (state.sourceType === 'dock') {
-      // Einfacher Tipp/Klick auf einen minimierten Chip im Dock -> Wiederherstellen!
       restoreWindow(state.winId);
     }
   }
@@ -576,7 +588,6 @@ export function createWindowGrid(config = {}) {
   window.addEventListener('pointerup', onPointerUp);
   window.addEventListener('pointercancel', onPointerCancel);
 
-  // Orientierungs- & Resize-Überwachung
   const onOrientationOrResize = () => {
     const nextCols = getCols();
     if (nextCols !== cols) {
@@ -612,6 +623,7 @@ export function createWindowGrid(config = {}) {
     },
     dispose() {
       cleanupDrag();
+      historyHeaderObserver?.disconnect();
       gridEl.removeEventListener('pointerdown', onPointerDown);
       dockEl.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
