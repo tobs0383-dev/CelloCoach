@@ -3,6 +3,7 @@ import { h } from './dom.js';
 
 const SVG_NS = ['http:', '', 'www.w3.org', '2000', 'svg'].join('/');
 const MAX_NOTES = 12;
+const SPAN_NOTE_COUNT = { 1: 4, 2: 8, 3: 12 };
 
 // Abgestimmt auf SessionRecorder & reale Cello-Tonleiter-Messdaten
 const PAUSE_RESET_MS = 145;          // Stille-Lücke, ab der derselbe Ton neu gesetzt wird
@@ -118,10 +119,11 @@ function computeStableCoreCents(samples, peakRms) {
   return Math.round(mean);
 }
 
-function formatStringLabel(note) {
+function formatStringLabel(note, compact = false) {
   if (note.instrumentId === 'cello' && note.stringIndex) {
     const sName = STRING_NAMES_CELLO[note.stringIndex];
-    return sName ? `${sName}-${lang.string || 'Saite'}` : `S${note.stringIndex}`;
+    if (!sName) return `S${note.stringIndex}`;
+    return compact ? sName : `${sName}-${lang.string || 'Saite'}`;
   }
   if (note.stringIndex != null) {
     return `S${note.stringIndex}`;
@@ -133,6 +135,7 @@ export function createNoteHistory() {
   /** @type {Array<object>} */
   const entries = [];
   let clefMode = 'bass'; // 'bass' | 'treble' | 'auto'
+  let currentSpan = 3;   // 1 (4 Noten) | 2 (8 Noten) | 3 (12 Noten)
 
   let activeTracker = null;
   let candidate = null;
@@ -141,18 +144,34 @@ export function createNoteHistory() {
   let latestFrameRms = 0;
   let unpitchedGapMs = 0;
   let lastFrameTimestamp = null;
-  // Auto-Erkennung der Timestamp-Einheit (ms vs. Sekunden)
-  // WICHTIG: performance.now() oder Date.now() sind immer in ms!
-  // AudioContext.currentTime startet bei < 1e4 und hat kleine Deltas (~0.010s).
   let timestampUnitScale = null;
   let prevRawTimestamp = null;
 
-  const titleEl = h('h2', { class: 'card__title history__title' }, lang.historyTitle);
+  // Kompakte Header-Buttons für die schmale Fenster-Titelleiste (~26-28px)
+  const btnBass = h('button', {
+    type: 'button',
+    class: 'win__tool-btn is-active',
+    title: lang.clefBass || 'Bassschlüssel'
+  }, '𝄢');
 
-  const btnBass = h('button', { type: 'button', class: 'btn btn--ghost btn--xs is-active' }, lang.clefBass || '𝄢 Bass');
-  const btnTreble = h('button', { type: 'button', class: 'btn btn--ghost btn--xs' }, lang.clefTreble || '𝄞 Violin');
-  const btnAuto = h('button', { type: 'button', class: 'btn btn--ghost btn--xs' }, lang.clefAuto || 'Auto');
-  const btnClear = h('button', { type: 'button', class: 'btn btn--ghost btn--xs' }, lang.historyClear || 'Leeren');
+  const btnTreble = h('button', {
+    type: 'button',
+    class: 'win__tool-btn',
+    title: lang.clefTreble || 'Violinschlüssel'
+  }, '𝄞');
+
+  const btnAuto = h('button', {
+    type: 'button',
+    class: 'win__tool-btn',
+    title: lang.clefAuto || 'Automatischer Schlüssel'
+  }, 'A');
+
+  const btnClear = h('button', {
+    type: 'button',
+    class: 'win__tool-btn',
+    title: lang.historyClear || 'Noten leeren',
+    'aria-label': lang.historyClear || 'Noten leeren'
+  }, '✕');
 
   const setClef = (mode) => {
     clefMode = mode;
@@ -162,10 +181,11 @@ export function createNoteHistory() {
     renderStaff();
   };
 
-  btnBass.addEventListener('click', () => setClef('bass'));
-  btnTreble.addEventListener('click', () => setClef('treble'));
-  btnAuto.addEventListener('click', () => setClef('auto'));
-  btnClear.addEventListener('click', () => {
+  btnBass.addEventListener('click', (e) => { e.stopPropagation(); setClef('bass'); });
+  btnTreble.addEventListener('click', (e) => { e.stopPropagation(); setClef('treble'); });
+  btnAuto.addEventListener('click', (e) => { e.stopPropagation(); setClef('auto'); });
+
+  function clear() {
     entries.length = 0;
     activeTracker = null;
     candidate = null;
@@ -173,42 +193,61 @@ export function createNoteHistory() {
     lastOnsetTimestamp = -Infinity;
     unpitchedGapMs = 0;
     renderStaff();
+  }
+
+  btnClear.addEventListener('click', (e) => {
+    e.stopPropagation();
+    clear();
   });
 
-  const toolbar = h('div', { class: 'history__toolbar' },
-    titleEl,
-    h('div', { class: 'history__controls' }, btnBass, btnTreble, btnAuto, btnClear)
+  const headerTools = h('div', { class: 'history__win-tools', 'data-no-drag': 'true' },
+    btnBass, btnTreble, btnAuto, btnClear
   );
 
   const emptyHint = h('p', { class: 'history__empty' }, lang.historyEmpty);
   const staffWrap = h('div', { class: 'history__staff-wrap' });
-  const el = h('section', { class: 'card history' }, toolbar, staffWrap, emptyHint);
+  const el = h('section', {
+    class: 'history',
+    'data-span': String(currentSpan)
+  }, staffWrap, emptyHint);
 
-  function chooseActiveClef() {
+  function getVisibleEntries() {
+    const limit = SPAN_NOTE_COUNT[currentSpan] || 12;
+    return entries.length > limit ? entries.slice(entries.length - limit) : entries;
+  }
+
+  function chooseActiveClef(visibleEntries) {
     if (clefMode === 'bass' || clefMode === 'treble') return clefMode;
-    if (entries.length === 0) return 'bass';
-    const avgMidi = entries.reduce((sum, e) => sum + e.midi, 0) / entries.length;
+    if (visibleEntries.length === 0) return 'bass';
+    const avgMidi = visibleEntries.reduce((sum, e) => sum + e.midi, 0) / visibleEntries.length;
     return avgMidi >= 62 ? 'treble' : 'bass';
   }
 
   function renderStaff() {
-    emptyHint.hidden = entries.length > 0;
+    const visibleEntries = getVisibleEntries();
+    const slotCapacity = SPAN_NOTE_COUNT[currentSpan] || 12;
+    emptyHint.hidden = visibleEntries.length > 0;
 
-    const activeClef = chooseActiveClef();
+    const activeClef = chooseActiveClef(visibleEntries);
     const bottomLineStep = CLEF_BOTTOM_STEP[activeClef];
 
-    const lineGap = 14;
+    // Exakt abgestimmte viewBox je Spaltenbreite (1x = 4 Noten, 2x = 8 Noten, 3x = 12 Noten)
+    // Komplett ohne horizontales Scrollen!
+    const lineGap = 13;
     const halfStepPx = lineGap / 2;
-    const topLineY = 58;
+    const topLineY = 46;
     const bottomLineY = topLineY + 4 * lineGap;
-    const svgHeight = 195;
-    const clefAreaWidth = 74;
-    const noteSpacing = 66;
-    const svgWidth = Math.max(760, clefAreaWidth + Math.max(entries.length, 10) * noteSpacing + 30);
+    const svgHeight = 176;
+
+    const clefAreaWidth = currentSpan === 1 ? 62 : 70;
+    const noteSpacing = currentSpan === 1 ? 58 : currentSpan === 2 ? 62 : 64;
+    const rightPad = currentSpan === 1 ? 24 : 28;
+    const svgWidth = clefAreaWidth + slotCapacity * noteSpacing + rightPad;
 
     const svg = svgEl('svg', {
       class: 'staff__svg',
       viewBox: `0 0 ${svgWidth} ${svgHeight}`,
+      preserveAspectRatio: 'xMidYMid meet',
       role: 'img',
       'aria-label': lang.historyTitle
     });
@@ -216,40 +255,40 @@ export function createNoteHistory() {
     for (let i = 0; i < 5; i++) {
       const y = topLineY + i * lineGap;
       svg.appendChild(svgEl('line', {
-        x1: 14,
+        x1: 12,
         y1: y,
-        x2: svgWidth - 14,
+        x2: svgWidth - 12,
         y2: y,
         class: 'staff__line'
       }));
     }
 
     svg.appendChild(svgEl('line', {
-      x1: 14, y1: topLineY, x2: 14, y2: bottomLineY, class: 'staff__barline'
+      x1: 12, y1: topLineY, x2: 12, y2: bottomLineY, class: 'staff__barline'
     }));
     svg.appendChild(svgEl('line', {
-      x1: svgWidth - 14, y1: topLineY, x2: svgWidth - 14, y2: bottomLineY, class: 'staff__barline'
+      x1: svgWidth - 12, y1: topLineY, x2: svgWidth - 12, y2: bottomLineY, class: 'staff__barline'
     }));
 
     if (activeClef === 'bass') {
       svg.appendChild(svgEl('text', {
-        x: 22,
+        x: 18,
         y: topLineY + 3.15 * lineGap,
         class: 'staff__clef staff__clef--bass'
       }, '𝄢'));
     } else {
       svg.appendChild(svgEl('text', {
-        x: 20,
+        x: 17,
         y: bottomLineY - 0.35 * lineGap,
         class: 'staff__clef staff__clef--treble'
       }, '𝄞'));
     }
 
-    entries.forEach((item, idx) => {
-      const x = clefAreaWidth + 28 + idx * noteSpacing;
+    visibleEntries.forEach((item, idx) => {
+      const x = clefAreaWidth + Math.round(noteSpacing * 0.45) + idx * noteSpacing;
       const offsetSteps = item.diatonicStep - bottomLineStep;
       const y = bottomLineY - offsetSteps * halfStepPx;
-      const isLatest = idx === entries.length - 1;
+      const isLatest = idx === visibleEntries.length - 1;
 
       const group = svgEl('g', {
         class: `staff__note staff__note--${item.state}${isLatest ? ' is-latest' : ''}`
@@ -259,7 +298,7 @@ export function createNoteHistory() {
         for (let s = -2; s >= offsetSteps; s -= 2) {
           const ly = bottomLineY - s * halfStepPx;
           group.appendChild(svgEl('line', {
-            x1: x - 16, y1: ly, x2: x + 16, y2: ly, class: 'staff__ledger'
+            x1: x - 15, y1: ly, x2: x + 15, y2: ly, class: 'staff__ledger'
           }));
         }
       }
@@ -268,22 +307,22 @@ export function createNoteHistory() {
         for (let s = 10; s <= offsetSteps; s += 2) {
           const ly = bottomLineY - s * halfStepPx;
           group.appendChild(svgEl('line', {
-            x1: x - 16, y1: ly, x2: x + 16, y2: ly, class: 'staff__ledger'
+            x1: x - 15, y1: ly, x2: x + 15, y2: ly, class: 'staff__ledger'
           }));
         }
       }
 
       if (item.isSharp) {
         group.appendChild(svgEl('text', {
-          x: x - 21,
+          x: x - 19,
           y: y + 5,
           class: 'staff__accidental'
         }, '♯'));
       }
 
       const stemDown = offsetSteps >= 4;
-      const stemX = stemDown ? x - 7.5 : x + 7.5;
-      const stemY2 = stemDown ? y + 36 : y - 36;
+      const stemX = stemDown ? x - 7 : x + 7;
+      const stemY2 = stemDown ? y + 33 : y - 33;
       group.appendChild(svgEl('line', {
         x1: stemX, y1: y, x2: stemX, y2: stemY2, class: 'staff__stem'
       }));
@@ -291,8 +330,8 @@ export function createNoteHistory() {
       group.appendChild(svgEl('ellipse', {
         cx: x,
         cy: y,
-        rx: 8.5,
-        ry: 6.2,
+        rx: 8,
+        ry: 5.8,
         transform: `rotate(-18 ${x} ${y})`,
         class: 'staff__head'
       }));
@@ -301,7 +340,7 @@ export function createNoteHistory() {
         const fingerLabel = item.finger === 0 ? '0' : String(item.finger);
         group.appendChild(svgEl('text', {
           x,
-          y: topLineY - 26,
+          y: topLineY - 19,
           'text-anchor': 'middle',
           class: 'staff__finger'
         }, fingerLabel));
@@ -309,62 +348,49 @@ export function createNoteHistory() {
 
       group.appendChild(svgEl('text', {
         x,
-        y: svgHeight - 26,
+        y: svgHeight - 22,
         'text-anchor': 'middle',
         class: 'staff__label'
       }, `${item.displayName}`));
 
       const centsSign = item.cents > 0 ? `+${item.cents}` : `${item.cents}`;
+      const sLabel = currentSpan === 1 ? item.shortStringLabel : item.stringLabel;
       const metaParts = [];
-      if (item.stringLabel) metaParts.push(item.stringLabel);
+      if (sLabel) metaParts.push(sLabel);
       metaParts.push(`${centsSign}c`);
 
       group.appendChild(svgEl('text', {
         x,
-        y: svgHeight - 10,
+        y: svgHeight - 8,
         'text-anchor': 'middle',
         class: 'staff__cents'
-      }, metaParts.join(' · ')));
+      }, metaParts.join('·')));
 
       svg.appendChild(group);
     });
 
     staffWrap.replaceChildren(svg);
-    staffWrap.scrollLeft = staffWrap.scrollWidth;
   }
 
-  /**
-   * Normiert frame.timestamp / note.timestamp zuverlässig auf Millisekunden!
-   * Ursache des vorherigen Bugs: performance.now() liefert z. B. 15000 (ms), was < 1e6 ist
-   * und fälschlich mit 1000 multipliziert wurde -> jedes 10ms-Frame-Delta wurde zu 10000ms (> 95ms),
-   * sodass der Kandidat bei JEDEM Frame zurückgesetzt wurde!
-   */
   function resolveTimestampMs(ts, isFrameTick = false) {
     if (!Number.isFinite(ts) || ts <= 0) {
       return performance.now();
     }
-
-    // Epoch-Timestamps (Date.now() > 1e11) sind garantiert bereits Millisekunden
     if (ts > 1e9) {
       timestampUnitScale = 1;
       return ts;
     }
-
     if (isFrameTick) {
       if (prevRawTimestamp != null) {
         const rawDelta = ts - prevRawTimestamp;
         if (rawDelta < -0.5) {
-          // Stream/WAV wurde neu gestartet -> Einheit neu bestimmen
           timestampUnitScale = null;
         } else if (timestampUnitScale == null && rawDelta > 0) {
-          // Ein Audio-Hop dauert ~10.7ms (= 0.0107s).
-          // Ist rawDelta < 0.5, liefert die Engine Sekunden (currentTime); sonst Millisekunden (performance.now()).
           timestampUnitScale = rawDelta < 0.5 ? 1000 : 1;
         }
       }
       prevRawTimestamp = ts;
     }
-
     const scale = timestampUnitScale ?? 1;
     return ts * scale;
   }
@@ -381,8 +407,10 @@ export function createNoteHistory() {
 
     if (rms >= tracker.peakRms * 0.65) {
       if (note.finger != null) tracker.entry.finger = note.finger;
-      const sLabel = formatStringLabel(note);
+      const sLabel = formatStringLabel(note, false);
+      const sShort = formatStringLabel(note, true);
       if (sLabel) tracker.entry.stringLabel = sLabel;
+      if (sShort) tracker.entry.shortStringLabel = sShort;
     }
 
     const stableCents = computeStableCoreCents(tracker.samples, tracker.peakRms);
@@ -399,7 +427,6 @@ export function createNoteHistory() {
     lastFrameTimestamp = tsMs;
     latestFrameRms = Number.isFinite(frame.rmsVolume) ? frame.rmsVolume : 0;
 
-    // Zeitachsen-Reset bei neuem WAV-Start oder Re-Start
     if ((activeTracker && tsMs + 50 < activeTracker.lastTimeMs) ||
         (candidate && tsMs + 50 < candidate.lastTimeMs)) {
       activeTracker = null;
@@ -459,7 +486,7 @@ export function createNoteHistory() {
       }
     }
 
-    // 2. Neuen Kandidaten anlegen oder fortführen (überbrückt bis zu 95ms Clarity-Dip wie bei G2)
+    // 2. Neuen Kandidaten anlegen oder fortführen
     if (!candidate || candidate.midi !== midi || (tsMs - candidate.lastTimeMs) > CANDIDATE_MAX_GAP_MS) {
       const octave = Number.isFinite(note.octave) ? note.octave : (Math.floor(midi / 12) - 1);
       const rawName = String(note.noteName || '').replace(/[0-9-]/g, '');
@@ -469,7 +496,8 @@ export function createNoteHistory() {
         isSharp,
         displayName: `${rawName || 'C'}${octave}`,
         finger: note.finger,
-        stringLabel: formatStringLabel(note),
+        stringLabel: formatStringLabel(note, false),
+        shortStringLabel: formatStringLabel(note, true),
         startTimeMs: tsMs,
         lastTimeMs: tsMs,
         frameCount: 1,
@@ -486,14 +514,16 @@ export function createNoteHistory() {
 
     if (rms >= candidate.peakRms * 0.65) {
       if (note.finger != null) candidate.finger = note.finger;
-      const sLabel = formatStringLabel(note);
+      const sLabel = formatStringLabel(note, false);
+      const sShort = formatStringLabel(note, true);
       if (sLabel) candidate.stringLabel = sLabel;
+      if (sShort) candidate.shortStringLabel = sShort;
     }
 
     const durationMs = candidate.lastTimeMs - candidate.startTimeMs;
     const hasEnoughRms = candidate.peakRms === 0 || candidate.peakRms >= MIN_NOTE_PEAK_RMS;
 
-    // 3. Kandidat hat Mindestdauer, Frame-Stabilität und Pegel erreicht -> ins Notensystem pushen!
+    // 3. Bestätigte Note in den 12er-Ringpuffer schieben
     if (
       durationMs >= MIN_CONFIRM_MS &&
       candidate.frameCount >= MIN_CONFIRM_FRAMES &&
@@ -508,7 +538,8 @@ export function createNoteHistory() {
         state: classifyIntonation(initialCents),
         displayName: candidate.displayName,
         finger: candidate.finger,
-        stringLabel: candidate.stringLabel
+        stringLabel: candidate.stringLabel,
+        shortStringLabel: candidate.shortStringLabel
       };
 
       entries.push(entry);
@@ -530,9 +561,29 @@ export function createNoteHistory() {
     }
   }
 
+  /**
+   * Passt die sichtbare Notenanzahl und SVG-viewBox dynamisch an die Fensterbreite an:
+   * span = 1 -> 4 Noten | span = 2 -> 8 Noten | span = 3 -> 12 Noten
+   * @param {1 | 2 | 3} span
+   */
+  function setSpan(span) {
+    const next = span === 1 || span === 2 || span === 3 ? span : 3;
+    if (next === currentSpan) return;
+    currentSpan = next;
+    el.dataset.span = String(currentSpan);
+    renderStaff();
+  }
+
   renderStaff();
 
-  return { el, onPitchFrame, onNote };
+  return {
+    el,
+    headerTools,
+    onPitchFrame,
+    onNote,
+    setSpan,
+    clear
+  };
 }
 
 export default createNoteHistory;

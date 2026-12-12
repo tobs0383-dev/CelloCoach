@@ -1,0 +1,87 @@
+# Projekt-Handover: CelloCoach – Adaptives 6-Zellen-Window-Grid & Touch-UI (iPhone / iPad / Desktop)
+
+## 1. Ausgangslage & Kontext
+Die Audio- und Notenerkennungs-Pipeline von `CelloCoach` steht und liefert sowohl im Export (`sessionRecorder.js`) als auch in der Live-Notenhistorie (`noteHistory.js` + `celloProfile.js`) stabile Ergebnisse ohne Geisternoten und mit getrimmten Kern-Cent-Werten.
+
+**Nächstes Ziel:** Umbau der Benutzeroberfläche (`src/ui/appView.js`, `fretboardView.js`, `noteHistory.js`, `tunerGauge.js`, `transportBar.js`, `packageIo.js` + CSS) auf ein extrem übersichtliches, touch-optimiertes **Tiling-Window-Grid** für **iPhone, iPad und Desktop**.
+
+---
+
+## 2. Gesamtlayout & Viewport-Budget
+Die Oberfläche gliedert sich vertikal in drei Bereiche:
+1. **Schmale, einzeilige Kopfzeile (`~38–42 px` Höhe):** Globale Steuerung komplett ohne horizontales Scrollen.
+2. **Adaptives 6-Zellen-Hauptgrid:**
+   * **Querformat (Landscape / Desktop / iPad / iPhone quer):** **3 Spalten × 2 Zeilen** (`3×2`).
+   * **Hochformat (Portrait / iPad & iPhone hoch):** **2 Spalten × 3 Zeilen** (`2×3`).
+   * **Viewport-Regel:** Im Querformat müssen **Kopfzeile + komplettes 3×2-Grid zu 100 % ohne Scrollen** auf den sichtbaren Bildschirm (`100dvh`, abzüglich Safe-Area-Insets) passen.
+3. **Minimier-Dock unterhalb des Grids:**
+   * Minimierte Fenster werden als kompakte Wiederherstellungs-Buttons (Chips) unterhalb der Tabelle abgelegt.
+   * Es ist ausdrücklich gewünscht/erlaubt, dass man im Querformat kurz nach unten scrollt, um das Dock mit den minimierten Fenstern zu erreichen – Hauptsache Kopfzeile + aktive Tabelle füllen den Screen ohne Scrollen.
+
+---
+
+## 3. Spezifikation der einzeiligen Kopfzeile (Top-Bar)
+* **Strikt einzeilig (`flex-wrap: nowrap`), kein horizontales Scrollen**, selbst auf schmalen iPhone-Screens (`320–390 px`).
+* **Kein breiter App-Titel** in der Leiste – stattdessen links ein kompakter **`☰ Menü`**-Button (für globale Aktionen wie Theme-Wechsel, Instrument/Presets, Kalibrierung oder Paket-I/O-Zugriff).
+* **Elemente in der Kopfzeile:**
+  1. **`☰ Menü`** (kompakter Button links)
+  2. **Mikrofon An/Aus** (kompakter Status-/Toggle-Button, ersetzt den bisherigen großen `.hero`-Block)
+  3. **Lektions-Transport** (`◀`, `▶`, `■`, `⏭` – kompakt gruppiert, ersetzt die bisherige eigene `transportBar`-Karte im Grid)
+  4. **Kompakter BPM-/Metronom-Button (z. B. `♩ 90 BPM`):** Zeigt im geschlossenen Zustand nur den aktuellen BPM-Wert (+ optischen Aktiv-Indikator/Puls, wenn das Metronom läuft). Ein Klick/Touch öffnet ein **Popover/Popup** mit:
+     * Metronom An/Aus
+     * BPM-Slider & großen `−`/`+` Touch-Buttons
+     * Taktart-Auswahl (z. B. `4/4`, `3/4`)
+     * Stimmton-Referenz (`A4`, z. B. `440–443 Hz`)
+
+---
+
+## 4. Fenster-System im 6-Zellen-Grid (Drag, Minimize & Auto-Expand)
+Alle UI-Module im Grid verhalten sich wie schlanke, verschiebbare Fenster:
+
+* **Schmale Fenster-Titelleisten (`~26–28 px` Höhe):**
+  * Dienen als **Drag-Handle** (Pointer-/Touch-Events für iOS + Maus für Desktop).
+  * Links: kompakter Modultitel. Rechts: Minimieren-Button (`–`).
+  * Bisherige große `<h2 class="card__title">` innerhalb der Einzelkomponenten entfallen bzw. wandern in diese schlanke Fenster-Titelleiste, um maximale Höhe für SVGs/Inhalte zu gewinnen.
+* **Module im Grid:**
+  * `Tuner` (inkl. Hinter-dem-Steg-Steuerung aus `tunerGauge.js`)
+  * `Griffbrett` (`fretboardView.js`)
+  * `Zuletzt gespielt` (`noteHistory.js`)
+  * `Lektion` (Zielton & Feedback aus `appView.js`)
+  * `Paket-I/O` (`packageIo.js` – kann im Grid liegen oder standardmäßig minimiert im Dock starten)
+
+### Automatisches Breiten-Wachstum (Auto-Expand) & Verkleinern (Drop-to-Split)
+Es gibt **keine manuellen `1× / 2× / 3×`-Buttons**. Die Breite ergibt sich dynamisch aus freien Nachbarzellen:
+1. **Welche Fenster wachsen dürfen:** Aktuell haben **nur `Zuletzt gespielt` und `Griffbrett`** variable Breiten (`canExpand: true`). Alle anderen Fenster (`Tuner`, `Lektion`, `Paket-I/O`) bleiben immer **`1 Zelle` breit**; liegt rechts neben ihnen eine leere Zelle, bleibt diese als sichtbarer freier Drop-Slot stehen.
+2. **Automatisches Erweitern nach rechts:** Liegen rechts neben `Zuletzt gespielt` oder `Griffbrett` in derselben Zeile eine oder zwei leere Zellen, dehnt sich das Fenster automatisch darüber aus:
+   * Im `3×2`-Querformat: bis zu **`1×`, `2×` oder `3×` Spaltenbreite**.
+   * Im `2×3`-Hochformat: bis zu **`1×` oder `2×` Spaltenbreite**.
+3. **Automatisches Verkleinern per Drag & Drop:**
+   * Zieht man ein anderes aktives Fenster **oder einen minimierten Knopf aus dem unteren Dock** auf eine Zelle, die aktuell von einem verbreiterten Fenster (`2×` oder `3×`) mitbelegt wird, **schrumpft/teilt** sich das breite Fenster automatisch und gibt genau diese Zielzelle für das abgelegte Fenster frei.
+   * Zieht man ein Fenster auf ein anderes belegtes `1×`-Fenster, tauschen beide ihre Plätze (Swap).
+   * Ein einfacher Tipp auf einen minimierten Chip im Dock stellt das Fenster in der nächsten freien Zelle wieder her (oder teilt ein breites Fenster von rechts auf, falls alle Zellen optisch belegt sind).
+4. **Persistenz:** Anordnung der Slots (`0–5`) und Minimiert-Status sollen in `localStorage` gespeichert werden.
+
+---
+
+## 5. Adaptive Inhalts-Ansichten je Fensterbreite (`setSpan(1 | 2 | 3)`)
+
+### A. `Zuletzt gespielt` (`src/ui/components/noteHistory.js`)
+Passt die Anzahl der sichtbaren Viertelnoten und die `viewBox`-Breite des Notensystems ohne horizontales Scrollen exakt an die aktuelle Spaltenbreite an:
+* **`1 Zelle` breit (`span = 1`):** Zeigt die letzten **4 Noten** (kompakte Ansicht).
+* **`2 Zellen` breit (`span = 2`):** Zeigt die letzten **8 Noten** (z. B. komplette Tonleiter).
+* **`3 Zellen` breit (`span = 3`):** Zeigt die letzten **12 Noten** (Vollansicht).
+* *(Schlüssel-Umschalter Bass/Violin/Auto & „Leeren“ kompakt in die Fenster-Titelleiste oder als Mini-Toolbar integrieren.)*
+
+### B. `Griffbrett` (`src/ui/components/fretboardView.js`)
+Wechselt je nach verfügbarer Spaltenbreite Darstellung und Tonumfang:
+* **`1 Zelle` breit (`span = 1`):** Aktuelle **senkrechte Ansicht** (Saiten C–G–D–A nebeneinander, 1. Lage).
+* **`2 Zellen` breit (`span = 2`):** **Waagerechte Ansicht (Querformat)** über **2 Lagen** (Sattel links, Saiten A–D–G–C übereinander, inkl. Lagenlinien & Finger-/Zielmarkierung).
+* **`3 Zellen` breit (`span = 3`):** **Waagerechte Ansicht (Querformat)** über **4 Lagen** (erweiterter Halsbereich über 4 Lagen mit Lagen-Orientierung).
+
+---
+
+## 6. Nächste Umsetzungsschritte für diesen Chat
+1. Bestandsdateien für den Umbau sichten: `src/ui/components/transportBar.js`, `src/ui/components/packageIo.js`, `src/lang/de.js` sowie das bestehende Stylesheet (`styles.css` / `index.html`).
+2. **Grid- & Window-Manager-Modul** (`windowGrid.js` o. ä.) mit Touch-fähigem Pointer-Drag-&-Drop, Auto-Expand-Berechnung, Orientierungs-Umschaltung (`3×2` <-> `2×3`) und Minimier-Dock bauen.
+3. **Top-Bar + BPM/Metronom-Popover** implementieren und in `appView.js` integrieren.
+4. `noteHistory.js` und `fretboardView.js` um `setSpan(1 | 2 | 3)` (4/8/12 Noten bzw. vertikal / 2 Lagen horizontal / 4 Lagen horizontal) erweitern.

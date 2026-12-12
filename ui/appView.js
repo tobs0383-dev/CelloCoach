@@ -3,15 +3,28 @@ import lang from '../lang/de.js';
 import { h } from './components/dom.js';
 import { createTunerGauge } from './components/tunerGauge.js';
 import { createFretboardView } from './components/fretboardView.js';
-import { createTransportBar } from './components/transportBar.js';
 import { createNoteHistory } from './components/noteHistory.js';
 import { createPackageIo } from './components/packageIo.js';
+import { createWindowGrid } from './components/windowGrid.js';
+import { createTopBar } from './components/topBar.js';
 
 const SILENCE_MS = 600;
 const THEME_KEY = 'cellocoach:theme';
 
 /**
- * Mountet die CelloCoach-Oberfläche.
+ * Entfernt alte redundante Karten-Rahmen/.card__title aus Bestandsmodulen,
+ * da die schlanke Fenster-Titelleiste (~26-28px) von windowGrid den Titel trägt.
+ */
+function stripLegacyCardChrome(el) {
+  if (!el) return el;
+  el.classList.remove('card');
+  const legacyTitle = el.querySelector(':scope > .card__title');
+  if (legacyTitle) legacyTitle.remove();
+  return el;
+}
+
+/**
+ * Mountet die touch-optimierte CelloCoach-Oberfläche (Top-Bar + 6-Zellen-Window-Grid + Dock).
  * @param {HTMLElement} rootElement
  * @param {{
  *   startAudioSession: () => Promise<boolean>,
@@ -20,80 +33,130 @@ const THEME_KEY = 'cellocoach:theme';
  *   setActiveInstrument: (id: string) => boolean,
  *   getActiveInstrument: () => {id: string, profile: object},
  *   listInstruments: () => string[],
- *   lesson?: { start?: Function, stop?: Function, next?: Function, getProgress?: Function }
+ *   lesson?: { start?: Function, stop?: Function, next?: Function, prev?: Function, getProgress?: Function }
  * }} [controls]
  * @returns {() => void} dispose
  */
 export function initAppView(rootElement, controls = {}) {
-  const tuner = createTunerGauge();
-  const fretboard = createFretboardView();
-  const transport = createTransportBar(controls);
-  const pkgIo = createPackageIo(controls);
-  const history = createNoteHistory();
-  const refreshAll = () => { transport.refreshProgress(); pkgIo.refreshTitle(); };
-
-  // Theme
+  // Theme initialisieren
   const applyTheme = (t) => { document.documentElement.dataset.theme = t; };
   let theme = localStorage.getItem(THEME_KEY)
     ?? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
   applyTheme(theme);
-  const themeBtn = h('button', { type: 'button', class: 'btn btn--ghost', 'aria-label': lang.themeToggle, title: lang.themeToggle });
-  const themeLabel = () => { themeBtn.textContent = theme === 'dark' ? lang.themeLight : lang.themeDark; };
-  themeLabel();
-  themeBtn.addEventListener('click', () => {
-    theme = theme === 'dark' ? 'light' : 'dark';
-    localStorage.setItem(THEME_KEY, theme);
-    applyTheme(theme);
-    themeLabel();
+
+  // Module erzeugen
+  const fretboard = createFretboardView();
+  const history = createNoteHistory();
+  const pkgIo = createPackageIo(controls);
+
+  const tuner = createTunerGauge({
+    onBridgeCommand(cmdId) {
+      const lesson = controls.lesson;
+      if (cmdId === 'play') lesson?.start?.();
+      else if (cmdId === 'stop') lesson?.stop?.();
+      else if (cmdId === 'record') lesson?.next?.();
+      else if (cmdId === 'undo') history.clear?.();
+      refreshAll();
+    }
   });
 
-  // Mikrofon-Button
-  let busy = false, micOn = false;
-  const micBtn = h('button', { type: 'button', class: 'btn btn--primary btn--hero' }, lang.startMic);
-  const micHint = h('p', { class: 'hero__hint' }, lang.startHint);
-  const audioBadge = h('span', { class: 'badge', 'data-state': 'off' }, lang.audioOff);
-  const hero = h('section', { class: 'hero' }, micBtn, micHint);
+  stripLegacyCardChrome(tuner.el);
+  stripLegacyCardChrome(pkgIo.el);
 
-  function renderAudio(status) {
-    micOn = status === 'on';
-    audioBadge.dataset.state = status;
-    audioBadge.textContent = status === 'on' ? lang.audioOn : status === 'error' ? lang.audioError : lang.audioOff;
-    micBtn.textContent = micOn ? lang.stopMic : lang.startMic;
-    micBtn.classList.toggle('btn--primary', !micOn);
-    micBtn.classList.toggle('btn--secondary', micOn);
-    hero.classList.toggle('hero--compact', micOn);
-    micHint.textContent = status === 'error' ? lang.audioErrorHint : lang.startHint;
-    micHint.hidden = micOn;
-    document.body.classList.toggle('is-listening', micOn);
-    if (!micOn) { tuner.setSilent(); fretboard.clearNote(); }
-  }
-
-  micBtn.addEventListener('click', async () => {
-    if (busy) return;
-    busy = true; micBtn.disabled = true;
-    try {
-      if (micOn) await controls.stopAudioSession?.();
-      else {
-        micBtn.textContent = lang.audioStarting;
-        await controls.startAudioSession?.();
-      }
-    } catch { renderAudio('error'); }
-    finally { busy = false; micBtn.disabled = false; renderAudio(micOn ? 'on' : audioBadge.dataset.state === 'error' ? 'error' : 'off'); }
-  });
-
-  // Lektion
+  // Lektion-Modul (ohne doppeltes <h2 class="card__title">)
   const targetNote = h('div', { class: 'lesson__note' }, '–');
   const targetMeta = h('div', { class: 'lesson__meta' });
-  const feedback = h('div', { class: 'lesson__feedback', 'data-state': 'idle', 'aria-live': 'polite' }, lang.lessonNoTarget);
-  const lessonCard = h('section', { class: 'card lesson' },
-    h('h2', { class: 'card__title' }, lang.lessonTitle), targetNote, targetMeta, feedback);
+  const feedback = h('div', {
+    class: 'lesson__feedback',
+    'data-state': 'idle',
+    'aria-live': 'polite'
+  }, lang.lessonNoTarget);
+  const lessonEl = h('section', { class: 'lesson' }, targetNote, targetMeta, feedback);
+
+  // 6-Zellen-Window-Grid initialisieren
+  const windowGrid = createWindowGrid({
+    defaultSlots: ['tuner', 'lesson', 'fretboard', 'history', null, null],
+    windows: [
+      {
+        id: 'tuner',
+        title: lang.tunerTitle || 'Stimmgerät',
+        el: tuner.el,
+        canExpand: false
+      },
+      {
+        id: 'fretboard',
+        title: lang.fretboardTitle || 'Griffbrett',
+        el: fretboard.el,
+        canExpand: true,
+        onSpanChange: (span) => fretboard.setSpan(span)
+      },
+      {
+        id: 'history',
+        title: lang.historyTitle || 'Zuletzt gespielt',
+        el: history.el,
+        headerTools: history.headerTools,
+        canExpand: true,
+        onSpanChange: (span) => history.setSpan(span)
+      },
+      {
+        id: 'lesson',
+        title: lang.lessonTitle || 'Übung',
+        el: lessonEl,
+        canExpand: false
+      },
+      {
+        id: 'pkg',
+        title: lang.zipTitle || 'Übungspaket',
+        el: pkgIo.el,
+        canExpand: false,
+        defaultMinimized: true
+      }
+    ]
+  });
+
+  // Einzeilige Top-Bar initialisieren
+  const topBar = createTopBar({
+    controls,
+    theme,
+    onToggleTheme() {
+      theme = theme === 'dark' ? 'light' : 'dark';
+      try { localStorage.setItem(THEME_KEY, theme); } catch {}
+      applyTheme(theme);
+      return theme;
+    },
+    onResetLayout() {
+      windowGrid.resetLayout();
+    },
+    onOpenPackageWindow() {
+      windowGrid.restoreWindow('pkg');
+    }
+  });
+
+  const refreshAll = () => {
+    topBar.refreshProgress();
+    pkgIo.refreshTitle();
+  };
+
+  function renderAudio(status = 'off') {
+    const micOn = status === 'on';
+    topBar.renderAudio(status);
+    document.body.classList.toggle('is-listening', micOn);
+    if (!micOn) {
+      tuner.setSilent();
+      fretboard.clearNote();
+    }
+  }
 
   // Events
   let silenceTimer = null;
   const armSilence = () => {
     clearTimeout(silenceTimer);
-    silenceTimer = setTimeout(() => { tuner.setSilent(); fretboard.clearNote(); }, SILENCE_MS);
+    silenceTimer = setTimeout(() => {
+      tuner.setSilent();
+      fretboard.clearNote();
+    }, SILENCE_MS);
   };
+
   const offs = [
     appState.on(EVENTS.PITCH_FRAME, (f) => {
       history.onPitchFrame(f);
@@ -125,18 +188,19 @@ export function initAppView(rootElement, controls = {}) {
     })
   ];
 
-  const header = h('header', { class: 'app__header' },
-    h('div', { class: 'app__brand' },
-      h('h1', { class: 'app__title' }, lang.appTitle),
-      h('p', { class: 'app__subtitle' }, lang.appSubtitle)),
-    h('div', { class: 'app__tools' }, audioBadge, themeBtn));
-
-  rootElement.replaceChildren(h('div', { class: 'app' },
-    header, hero,
-    h('main', { class: 'grid' }, tuner.el, fretboard.el, history.el, lessonCard, pkgIo.el, transport.el)));
+  // Viewport-Shell + Minimier-Dock darunter
+  const viewportShell = h('div', { class: 'app-viewport' }, topBar.el, windowGrid.gridEl);
+  rootElement.replaceChildren(h('div', { class: 'app-shell' }, viewportShell, windowGrid.dockEl));
   renderAudio('off');
 
-  return () => { offs.forEach((o) => o()); clearTimeout(silenceTimer); rootElement.replaceChildren(); };
+  return () => {
+    offs.forEach((o) => o());
+    clearTimeout(silenceTimer);
+    topBar.dispose();
+    windowGrid.dispose();
+    tuner.dispose?.();
+    rootElement.replaceChildren();
+  };
 }
 
 export default initAppView;
