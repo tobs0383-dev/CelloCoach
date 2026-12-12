@@ -1,91 +1,148 @@
 import { h, s } from './dom.js';
 import lang from '../../lang/de.js';
 
-// Cello: Saite 1 = A3 ... Saite 4 = C2 (MIDI der leeren Saiten)
+// Cello: Saite 1 = A3 (57), Saite 2 = D3 (50), Saite 3 = G2 (43), Saite 4 = C2 (36)
 const OPEN_MIDI = { 1: 57, 2: 50, 3: 43, 4: 36 };
-const STRING_NAMES = { 1: 'A', 2: 'D', 3: 'G', 4: 'C' };
+const STRING_LABELS = { 1: 'A', 2: 'D', 3: 'G', 4: 'C' };
 
-// Senkrecht (span = 1): C links -> A rechts, 1. Lage (~5-6 Halbtöne)
-const VERT_STRINGS = [4, 3, 2, 1];
-// Waagerecht (span = 2 / 3): Sattel links, A oben -> C unten
-const HORIZ_STRINGS = [1, 2, 3, 4];
+// Senkrecht (1×): tiefe C-Saite links -> hohe A-Saite rechts
+const VERTICAL_STRINGS = [4, 3, 2, 1];
+// Waagerecht (2× / 3×): hohe A-Saite oben -> tiefe C-Saite unten
+const HORIZONTAL_STRINGS = [1, 2, 3, 4];
 
-// Lagen-Anker (1. Finger auf der jeweiligen Saite in Halbtönen über leerer Saite):
-// I. Lage = +2 (z. B. D auf C-Saite), II. Lage = +4, III. Lage = +5, IV. Lage = +7
+// Römische Lagen-Markierungen (Halbton des 1. Fingers in der jeweiligen Standardlage)
 const POSITION_MARKERS = [
   { semi: 2, roman: 'I' },
   { semi: 4, roman: 'II' },
   { semi: 5, roman: 'III' },
   { semi: 7, roman: 'IV' },
-  { semi: 9, roman: '4.' },
-  { semi: 10, roman: '' },
-  { semi: 12, roman: '8va' }
+  { semi: 9, roman: 'V' },
+  { semi: 10, roman: 'VI' },
+  { semi: 12, roman: 'VII' }
 ];
 
+// 1× & 2× Ansicht: D (+2), E (+4), F (+5) auf der C-Saite hervorheben
+const BASE_HIGHLIGHT_SEMIS = new Set([2, 4, 5]);
+// 3× Ansicht: zusätzlich G (+7) und Oktave C (+12) hervorheben
+const WIDE_HIGHLIGHT_SEMIS = new Set([2, 4, 5, 7, 12]);
+
 /**
- * Physikalisches Saitenlängen-Modell auf [0..1] normiert für [0..maxSemis] Halbtöne.
+ * Stellt helle App-Schriftfarbe (--text) für Saiten-/Lagenlabels sicher
+ * und trennt hervorgehobene Linien klar von abgeschwächten Halbtönen.
  */
-function semiRatio(semis, maxSemis) {
-  if (semis <= 0) return 0;
-  const clamped = Math.min(maxSemis + 0.6, Math.max(0, semis));
-  const num = 1 - Math.pow(2, -clamped / 12);
-  const den = 1 - Math.pow(2, -maxSemis / 12);
-  return den > 0 ? num / den : 0;
+function injectFretboardStyles() {
+  if (typeof document === 'undefined') return;
+  let style = document.getElementById('fb-sublines-style');
+  if (!style) {
+    style = document.createElement('style');
+    style.id = 'fb-sublines-style';
+    document.head.appendChild(style);
+  }
+  style.textContent = `
+    .fb__strlabel,
+    .fb__roman {
+      fill: var(--text) !important;
+      font-weight: 700;
+      opacity: 1 !important;
+    }
+    .fb__strlabel {
+      font-size: 13px;
+    }
+    .fb__roman {
+      font-size: 11.5px;
+    }
+    .fb__pos--main {
+      stroke: var(--text) !important;
+      stroke-width: 2.1;
+      opacity: 0.58;
+      stroke-dasharray: none;
+    }
+    .fb__pos--sub {
+      stroke: var(--muted) !important;
+      stroke-width: 1.1;
+      opacity: 0.2;
+      stroke-dasharray: none;
+    }
+  `;
 }
 
 /**
- * Adaptives Cello-Griffbrett (SVG) mit Ist- und Soll-Markierung:
- * - span = 1: Senkrecht (C-G-D-A nebeneinander, 1. Lage)
- * - span = 2: Waagerecht über 2 Lagen (Sattel links, A-D-G-C übereinander, bis ~7 Halbtöne)
- * - span = 3: Waagerecht über 4 Lagen (Sattel links, A-D-G-C übereinander, bis 12 Halbtöne)
+ * Physikalische Saitenteilung (normiert 0..1 vom Sattel bis maxSemis),
+ * damit die Abstände nach oben/rechts realistisch enger werden und immer 100% der Board-Länge nutzen.
+ */
+function ratioForSemi(semi, maxSemis) {
+  if (semi <= 0) return 0;
+  const raw = 1 - Math.pow(2, -semi / 12);
+  const maxRaw = 1 - Math.pow(2, -maxSemis / 12);
+  return maxRaw > 0 ? raw / maxRaw : 0;
+}
+
+/**
+ * Adaptives Cello-Griffbrett mit `setSpan(1 | 2 | 3)`:
+ * - span = 1: Senkrechte Ansicht (1. Lage, bis Halbton 6)
+ * - span = 2: Waagerechte Ansicht über 2 Lagen (bis Halbton 8)
+ * - span = 3: Waagerechte Ansicht über 4 Lagen (bis Halbton 12)
  */
 export function createFretboardView() {
+  injectFretboardStyles();
+
   let currentSpan = 1;
-  let lastNote = null;
-  let lastTarget = null;
+  let currentNote = null;
+  let currentTarget = null;
 
   const svgWrap = h('div', { class: 'fb__wrap' });
   const info = h('div', { class: 'fb__info' });
-  const el = h('section', {
-    class: 'fretboard',
-    'data-span': '1'
-  }, svgWrap, info);
+  const el = h('section', { class: 'fretboard', 'data-span': '1' }, svgWrap, info);
 
-  let activeRefs = null;
+  let stringLines = new Map();
+  let targetCircle = null;
+  let dotCircle = null;
+  let dotText = null;
+  let placeFn = null;
+  let maxVisibleSemis = 6;
 
-  function buildBoard() {
+  function midiToSemis(str, midi) {
+    return midi - OPEN_MIDI[str];
+  }
+
+  function buildGeometry() {
+    stringLines = new Map();
+    const highlightSet = currentSpan === 3 ? WIDE_HIGHLIGHT_SEMIS : BASE_HIGHLIGHT_SEMIS;
+
     if (currentSpan === 1) {
-      // =====================================================================
-      // SPAN 1: SENKRECHTE ANSICHT (1. Lage, kompakt & hoch)
-      // =====================================================================
-      const maxSemis = 6;
-      const X0 = 56;
-      const DX = 46;
-      const Y_NUT = 26;
-      const BOARD_H = 198;
-      const xOf = (str) => X0 + VERT_STRINGS.indexOf(str) * DX;
-      const yOf = (semis) => Y_NUT + semiRatio(semis, maxSemis) * (BOARD_H - 14);
+      // --- 1× ZELLE: SENKRECHTE ANSICHT (1. Lage) ---
+      maxVisibleSemis = 6;
+      const W = 250;
+      const H = 265;
+      const X0 = 52;
+      const DX = 48;
+      const Y_NUT = 28;
+      const BOARD_H = 222;
 
-      const boardRect = s('rect', {
+      const xOf = (str) => X0 + VERTICAL_STRINGS.indexOf(str) * DX;
+      const yOf = (semi) => Y_NUT + Math.min(1.04, ratioForSemi(semi, maxVisibleSemis)) * BOARD_H;
+
+      const board = s('rect', {
         x: X0 - 20,
         y: Y_NUT,
         width: 3 * DX + 40,
-        height: BOARD_H,
+        height: BOARD_H + 8,
         rx: 8,
         class: 'fb__board'
       });
 
       const posEls = [];
-      [2, 4, 5].forEach((semi) => {
+      for (let semi = 1; semi <= maxVisibleSemis; semi++) {
         const y = yOf(semi);
+        const isHighlight = highlightSet.has(semi);
         posEls.push(s('line', {
           x1: X0 - 18,
           y1: y,
           x2: xOf(1) + 18,
           y2: y,
-          class: 'fb__pos'
+          class: isHighlight ? 'fb__pos fb__pos--main' : 'fb__pos fb__pos--sub'
         }));
-      });
+      }
 
       const nut = s('line', {
         x1: X0 - 20,
@@ -95,231 +152,225 @@ export function createFretboardView() {
         class: 'fb__nut'
       });
 
-      const stringLabels = VERT_STRINGS.map((str) =>
+      const labels = VERTICAL_STRINGS.map((str) =>
         s('text', {
           x: xOf(str),
-          y: 14,
+          y: 16,
           'text-anchor': 'middle',
-          class: 'fb__str-label'
-        }, STRING_NAMES[str])
+          class: 'fb__strlabel'
+        }, STRING_LABELS[str])
       );
 
-      const strings = VERT_STRINGS.map((str) =>
-        s('line', {
+      const strEls = VERTICAL_STRINGS.map((str) => {
+        const line = s('line', {
           x1: xOf(str),
           y1: Y_NUT,
           x2: xOf(str),
-          y2: Y_NUT + BOARD_H,
+          y2: Y_NUT + BOARD_H + 8,
           class: 'fb__string',
           'data-string': str
-        })
-      );
+        });
+        stringLines.set(str, line);
+        return line;
+      });
 
-      const target = s('circle', { r: 11, class: 'fb__target', visibility: 'hidden' });
-      const dot = s('circle', { r: 10, class: 'fb__dot', visibility: 'hidden' });
-      const dotText = s('text', { class: 'fb__dottext', 'text-anchor': 'middle', visibility: 'hidden' });
+      targetCircle = s('circle', { r: 12, class: 'fb__target', visibility: 'hidden' });
+      dotCircle = s('circle', { r: 11, class: 'fb__dot', visibility: 'hidden' });
+      dotText = s('text', { class: 'fb__dottext', 'text-anchor': 'middle', visibility: 'hidden' });
+
+      placeFn = (circle, str, semis) => {
+        const cx = xOf(str);
+        const cy = semis <= 0 ? Y_NUT - 8 : yOf(semis);
+        circle.setAttribute('cx', cx);
+        circle.setAttribute('cy', cy);
+        circle.setAttribute('visibility', 'visible');
+        return { cx, cy };
+      };
 
       const svg = s('svg', {
-        viewBox: '0 0 250 234',
-        preserveAspectRatio: 'xMidYMid meet',
-        class: 'fb__svg fb__svg--vert',
+        viewBox: `0 0 ${W} ${H}`,
+        class: 'fb__svg fb__svg--vertical',
         role: 'img',
         'aria-label': lang.fretboardTitle
-      }, boardRect, ...posEls, nut, ...stringLabels, ...strings, target, dot, dotText);
+      }, board, ...posEls, nut, ...labels, ...strEls, targetCircle, dotCircle, dotText);
 
-      activeRefs = {
-        svg,
-        strings,
-        target,
-        dot,
-        dotText,
-        place(circle, str, semis) {
-          const cx = xOf(str);
-          const cy = semis <= 0 ? Y_NUT - 7 : yOf(semis);
-          circle.setAttribute('cx', cx);
-          circle.setAttribute('cy', cy);
-          circle.setAttribute('visibility', 'visible');
-          return { cx, cy };
-        }
-      };
+      svgWrap.replaceChildren(svg);
     } else {
-      // =====================================================================
-      // SPAN 2 (2 Lagen, bis 7 Halbtöne) & SPAN 3 (4 Lagen, bis 12 Halbtöne)
-      // WAAGERECHTE ANSICHT (Sattel links, Saiten A-D-G-C übereinander)
-      // =====================================================================
-      const isFourPos = currentSpan === 3;
-      const maxSemis = isFourPos ? 12 : 7;
-      const VB_W = isFourPos ? 760 : 500;
-      const VB_H = 176;
-      const X_NUT = 44;
-      const BOARD_W = VB_W - X_NUT - 18;
-      const Y0 = 42;
-      const DY = 34;
+      // --- 2× / 3× ZELLEN: WAAGERECHTE ANSICHT (2 Lagen bzw. 4 Lagen) ---
+      maxVisibleSemis = currentSpan === 2 ? 8 : 12;
+      const W = currentSpan === 2 ? 540 : 820;
+      const H = 205;
+      const X_NUT = 46;
+      const BOARD_W = W - X_NUT - 26;
+      const Y0 = 46;
+      const DY = 38;
+      const BOARD_TOP = Y0 - 16;
+      const BOARD_H = 3 * DY + 32;
 
-      const yOf = (str) => Y0 + HORIZ_STRINGS.indexOf(str) * DY;
-      const xOf = (semis) => X_NUT + semiRatio(semis, maxSemis) * (BOARD_W - 18);
+      const yOf = (str) => Y0 + HORIZONTAL_STRINGS.indexOf(str) * DY;
+      const xOf = (semi) => X_NUT + Math.min(1.03, ratioForSemi(semi, maxVisibleSemis)) * BOARD_W;
 
-      const boardRect = s('rect', {
+      const board = s('rect', {
         x: X_NUT,
-        y: Y0 - 16,
-        width: BOARD_W,
-        height: 3 * DY + 32,
+        y: BOARD_TOP,
+        width: BOARD_W + 12,
+        height: BOARD_H,
         rx: 8,
         class: 'fb__board'
       });
 
       const posEls = [];
-      for (let semi = 1; semi <= maxSemis; semi++) {
-        const marker = POSITION_MARKERS.find((m) => m.semi === semi);
-        const isMajor = Boolean(marker && marker.roman);
-        const x = xOf(semi);
 
+      // 1) Jeder Halbtonschritt 1..maxVisibleSemis als senkrechte Linie:
+      //    Bei span=2: D(2), E(4), F(5) hervorgehoben; bei span=3 zusätzlich G(7) und Oktave(12)
+      for (let semi = 1; semi <= maxVisibleSemis; semi++) {
+        const x = xOf(semi);
+        const isHighlight = highlightSet.has(semi);
         posEls.push(s('line', {
           x1: x,
-          y1: Y0 - 15,
+          y1: BOARD_TOP + 2,
           x2: x,
-          y2: yOf(4) + 15,
-          class: isMajor ? 'fb__pos fb__pos--major' : 'fb__pos fb__pos--minor'
+          y2: BOARD_TOP + BOARD_H - 2,
+          class: isHighlight ? 'fb__pos fb__pos--main' : 'fb__pos fb__pos--sub'
         }));
-
-        if (isMajor) {
-          posEls.push(s('text', {
-            x,
-            y: 17,
-            'text-anchor': 'middle',
-            class: 'fb__pos-label'
-          }, marker.roman));
-        }
       }
+
+      // 2) Römische Lagen-Ziffern oben in App-Schriftfarbe (--text)
+      POSITION_MARKERS.forEach(({ semi, roman }) => {
+        if (semi > maxVisibleSemis) return;
+        const x = xOf(semi);
+        posEls.push(s('text', {
+          x,
+          y: BOARD_TOP - 8,
+          'text-anchor': 'middle',
+          class: 'fb__roman'
+        }, roman));
+      });
 
       const nut = s('line', {
         x1: X_NUT,
-        y1: Y0 - 16,
+        y1: BOARD_TOP,
         x2: X_NUT,
-        y2: yOf(4) + 16,
+        y2: BOARD_TOP + BOARD_H,
         class: 'fb__nut'
       });
 
-      const stringLabels = HORIZ_STRINGS.map((str) =>
+      const labels = HORIZONTAL_STRINGS.map((str) =>
         s('text', {
-          x: 16,
-          y: yOf(str) + 4,
+          x: 18,
+          y: yOf(str) + 4.5,
           'text-anchor': 'middle',
-          class: 'fb__str-label'
-        }, STRING_NAMES[str])
+          class: 'fb__strlabel'
+        }, STRING_LABELS[str])
       );
 
-      const strings = HORIZ_STRINGS.map((str) =>
-        s('line', {
+      const strEls = HORIZONTAL_STRINGS.map((str) => {
+        const line = s('line', {
           x1: X_NUT,
           y1: yOf(str),
-          x2: X_NUT + BOARD_W,
+          x2: X_NUT + BOARD_W + 12,
           y2: yOf(str),
           class: 'fb__string',
           'data-string': str
-        })
-      );
+        });
+        stringLines.set(str, line);
+        return line;
+      });
 
-      const target = s('circle', { r: 11, class: 'fb__target', visibility: 'hidden' });
-      const dot = s('circle', { r: 10.5, class: 'fb__dot', visibility: 'hidden' });
-      const dotText = s('text', { class: 'fb__dottext', 'text-anchor': 'middle', visibility: 'hidden' });
+      targetCircle = s('circle', { r: 12, class: 'fb__target', visibility: 'hidden' });
+      dotCircle = s('circle', { r: 11, class: 'fb__dot', visibility: 'hidden' });
+      dotText = s('text', { class: 'fb__dottext', 'text-anchor': 'middle', visibility: 'hidden' });
+
+      placeFn = (circle, str, semis) => {
+        const cx = semis <= 0 ? X_NUT - 9 : xOf(semis);
+        const cy = yOf(str);
+        circle.setAttribute('cx', cx);
+        circle.setAttribute('cy', cy);
+        circle.setAttribute('visibility', 'visible');
+        return { cx, cy };
+      };
 
       const svg = s('svg', {
-        viewBox: `0 0 ${VB_W} ${VB_H}`,
-        preserveAspectRatio: 'xMidYMid meet',
-        class: 'fb__svg fb__svg--horiz',
+        viewBox: `0 0 ${W} ${H}`,
+        class: 'fb__svg fb__svg--horizontal',
         role: 'img',
         'aria-label': lang.fretboardTitle
-      }, boardRect, ...posEls, nut, ...stringLabels, ...strings, target, dot, dotText);
+      }, board, ...posEls, nut, ...labels, ...strEls, targetCircle, dotCircle, dotText);
 
-      activeRefs = {
-        svg,
-        strings,
-        target,
-        dot,
-        dotText,
-        place(circle, str, semis) {
-          const cx = semis <= 0 ? X_NUT - 11 : xOf(semis);
-          const cy = yOf(str);
-          circle.setAttribute('cx', cx);
-          circle.setAttribute('cy', cy);
-          circle.setAttribute('visibility', 'visible');
-          return { cx, cy };
-        }
-      };
+      svgWrap.replaceChildren(svg);
     }
 
-    svgWrap.replaceChildren(activeRefs.svg);
-    applyTarget();
-    applyNote();
+    renderTarget();
+    renderNote();
   }
 
-  const midiToSemis = (str, midi) => midi - OPEN_MIDI[str];
-
-  function applyNote() {
-    if (!activeRefs) return;
-    const n = lastNote;
-    if (!n || !OPEN_MIDI[n.stringIndex]) {
-      activeRefs.dot.setAttribute('visibility', 'hidden');
-      activeRefs.dotText.setAttribute('visibility', 'hidden');
-      activeRefs.strings.forEach((l) => l.classList.remove('is-active'));
+  function renderNote() {
+    if (!dotCircle || !dotText || !placeFn) return;
+    if (!currentNote || !OPEN_MIDI[currentNote.stringIndex]) {
+      dotCircle.setAttribute('visibility', 'hidden');
+      dotText.setAttribute('visibility', 'hidden');
+      stringLines.forEach((l) => l.classList.remove('is-active'));
       info.textContent = '';
       return;
     }
 
-    activeRefs.strings.forEach((l) =>
-      l.classList.toggle('is-active', Number(l.getAttribute('data-string')) === n.stringIndex)
-    );
-    const { cx, cy } = activeRefs.place(activeRefs.dot, n.stringIndex, midiToSemis(n.stringIndex, n.midi));
-    activeRefs.dotText.setAttribute('x', cx);
-    activeRefs.dotText.setAttribute('y', cy + 4);
-    activeRefs.dotText.textContent = n.finger != null ? (lang.fingerLabels?.[n.finger] ?? String(n.finger)) : '';
-    activeRefs.dotText.setAttribute('visibility', 'visible');
-    activeRefs.dot.classList.toggle('is-open', Boolean(n.isOpenString || n.finger === 0));
+    const n = currentNote;
+    stringLines.forEach((l, str) => l.classList.toggle('is-active', str === n.stringIndex));
 
-    const sName = STRING_NAMES[n.stringIndex];
-    const parts = [sName ? `${sName}-${lang.string || 'Saite'}` : `${lang.string} ${n.stringIndex}`];
+    const semis = midiToSemis(n.stringIndex, n.midi);
+    const { cx, cy } = placeFn(dotCircle, n.stringIndex, semis);
+
+    dotText.setAttribute('x', cx);
+    dotText.setAttribute('y', cy + 4);
+    dotText.textContent = n.finger != null ? (lang.fingerLabels?.[n.finger] ?? String(n.finger)) : '';
+    dotText.setAttribute('visibility', 'visible');
+    dotCircle.classList.toggle('is-open', !!n.isOpenString || semis <= 0);
+
+    const sLabel = STRING_LABELS[n.stringIndex]
+      ? `${STRING_LABELS[n.stringIndex]}-${lang.string || 'Saite'}`
+      : `${lang.string} ${n.stringIndex}`;
+    const parts = [sLabel];
     if (n.position != null) parts.push(`${lang.position} ${n.position}`);
     if (n.finger != null) parts.push(n.finger === 0 ? lang.openString : `${lang.finger} ${n.finger}`);
     info.textContent = parts.join(' · ');
   }
 
-  function applyTarget() {
-    if (!activeRefs) return;
-    const t = lastTarget;
-    if (!t || !OPEN_MIDI[t.targetString]) {
-      activeRefs.target.setAttribute('visibility', 'hidden');
+  function renderTarget() {
+    if (!targetCircle || !placeFn) return;
+    if (!currentTarget || !OPEN_MIDI[currentTarget.targetString]) {
+      targetCircle.setAttribute('visibility', 'hidden');
       return;
     }
-    activeRefs.place(activeRefs.target, t.targetString, midiToSemis(t.targetString, t.midi));
+    const semis = midiToSemis(currentTarget.targetString, currentTarget.midi);
+    placeFn(targetCircle, currentTarget.targetString, semis);
   }
 
   function setSpan(span) {
-    const next = span === 1 || span === 2 || span === 3 ? span : 1;
-    if (next === currentSpan && activeRefs) return;
+    const next = Math.max(1, Math.min(3, Number(span) || 1));
+    if (next === currentSpan && svgWrap.firstChild) return;
     currentSpan = next;
-    el.dataset.span = String(currentSpan);
-    buildBoard();
+    el.dataset.span = String(next);
+    buildGeometry();
   }
 
-  buildBoard();
+  buildGeometry();
 
   return {
     el,
+    setSpan,
     setNote(n) {
       if (!n || !OPEN_MIDI[n.stringIndex]) return;
-      lastNote = n;
-      applyNote();
+      currentNote = n;
+      renderNote();
     },
     setTarget(t) {
-      lastTarget = t || null;
-      applyTarget();
+      currentTarget = t || null;
+      renderTarget();
     },
     clearNote() {
-      lastNote = null;
-      applyNote();
-    },
-    setSpan
+      currentNote = null;
+      renderNote();
+    }
   };
 }
 

@@ -1,0 +1,73 @@
+# Projekt-Handover: CelloCoach (Adaptive Touch-UI, Mehrspur-Editor & DSP-Engine)
+
+## 1. Projektüberblick & Ordnerstruktur
+**CelloCoach** ist eine browserbasierte WebAudio-Trainings- und Noteneditor-App für Cello (Vanilla JS ES-Module, kein Bundler/Framework, SVG-Visualisierungen, CSS Custom Properties).
+
+- **Wichtig zur Pfadstruktur:** Der lokale Entwicklungsserver serviert direkt aus dem Quellordner (ohne `src/`-Präfix in den URLs):
+  - `index.html` bindet `./ui/theme.css` und `./core/main.js` ein.
+  - UI-Dateien liegen unter `./ui/` und `./ui/components/`.
+  - Audio-/Export-Module liegen unter `./shared/audio/` und `./shared/export/`.
+  - Instrumenten-Logik liegt unter `./instruments/cello/` (`celloProfile.js`, `fingerboard.js`, `timbre.js`, `filterPresets.js`).
+- **Event-Bus (`./core/appState.js`):** Zentrale Entkopplung über `EVENTS.PITCH_FRAME`, `EVENTS.INSTRUMENT_NOTE`, `EVENTS.AUDIO_STATE`, `EVENTS.LESSON_TARGET`, `EVENTS.LESSON_FEEDBACK`.
+- **SVG-Namespace-Hinweis:** In neuen SVG-Komponenten für `createElementNS` immer `['http:', '', 'www.w3.org', '2000', 'svg'].join('/')` verwenden, damit der Namespace-String beim Kopieren/Ausgeben nie verkürzt wird.
+
+---
+
+## 2. Aktueller Stand (Was bereits fertig umgesetzt & getestet ist)
+
+### A. Touch-Viewport & Kopfzeile (`ui/theme.css`, `ui/components/topBar.js`)
+1. **iPad-Frame & Responsive Viewport (`ui/theme.css`):**
+   - Auf großen Desktop-/Ultrawide-Monitoren zentriert sich die App auf **iPad-Querformat (`1180 × 820 px`)**; auf echten Tablets/Smartphones füllt sie `100dvh` ohne Scrollzwang.
+2. **Einzeilige Top-Bar (`ui/components/topBar.js`):**
+   - Strikt einzeilig (`~40 px`), Popovers über `.tbar__pop-anchor` sauber absolut unter ihrem jeweiligen Button verankert.
+   - **`☰ Menü`:** Instrumentenwahl, Hell/Dunkel-Theme, Paket-I/O öffnen, Grid-Layout zurücksetzen.
+   - **`● Mikro`:** Startet/stoppt `controls.startAudioSession()` / `stopAudioSession()` mit Live-Fehlerdiagnose.
+   - **`Modus ▾` (`Intonation` | `Lernmodus` | `Editor`):** Speichert den aktiven Modus in `localStorage` (`cellocoach:mode.v1`) und auf `<html data-app-mode="...">`. `Intonation` und `Editor` sind voll aktiv, `Lernmodus` ist als Vorschau-Platzhalter angelegt.
+   - **`Datei ▾` (kontextsensitiv für alle Modi):**
+     - Im *Intonations-/Lernmodus*: Audio/Take importieren, Mitschnitt exportieren, In Editor öffnen, Übungspaket (ZIP), Zuletzt gespielt leeren.
+     - Im *Editor-Modus*: Neues leeres Stück, Stück/Take öffnen (`.json`), Stück speichern (`.cceditor.json`), Übungspaket (ZIP).
+   - **Lektions-Transport (`◀ ▶ ■ ⏭`)** + **`♩ BPM`-Popover:** Sample-genaues WebAudio-Metronom (`startMetronome`, `stopMetronome`, `getMetroPrefs`), Taktart (`4/4`, `3/4`, `2/4`, `6/8`) und Stimmton `A4`.
+
+### B. Modus „Intonation“ – 6-Zellen-Tiling-Grid (`ui/components/windowGrid.js`, `ui/appView.js`)
+1. **6 feste logische Slots (`3×2` Landscape, `2×3` Portrait):**
+   - Pointer-Drag-&-Drop über schmale Titelleisten (`~27 px`), unteres Minimier-Dock, Persistenz unter `cellocoach:windowGrid.v1` (inkl. automatischer Heilung leerer Layouts in `appView.js`).
+   - **Auto-Expand & Drop-to-Split:** `Griffbrett` und `Zuletzt gespielt` haben `canExpand: true` und dehnen sich automatisch in rechts freie Nachbarzellen derselben Zeile aus (`setSpan(1 | 2 | 3)`).
+   - Kompatibel mit dynamisch injizierten `↑ Import` / `↓ Export`-Dropdowns aus `initLastPlayedExport.js`.
+2. **Adaptive Fachkomponenten:**
+   - `ui/components/noteHistory.js`: Zeigt je nach `setSpan(1 | 2 | 3)` exakt **4 / 8 / 12 Viertelnoten** ohne Horizontal-Scroll; Schlüssel-Buttons (`𝄢`, `𝄞`, `A`, `✕`) liegen in der Fenster-Titelleiste.
+   - `ui/components/fretboardView.js`: Reagiert auf `setSpan(1 | 2 | 3)` (`1×` = senkrecht 1. Lage bis Halbton 6; `2×` = waagerecht bis Halbton 8; `3×` = waagerecht bis Halbton 12). Alle Halbtonschritte sind als Linien sichtbar; bei `1×`/`2×` sind **D (+2), E (+4), F (+5)** hervorgehoben, bei `3×` zusätzlich **G (+7)** und **Oktave (+12)**.
+   - `ui/components/tunerGauge.js` & `packageIo.js`: Ohne redundante `<h2 class="card__title">`-Header ins Grid eingebettet.
+
+### C. Modus „Editor“ – Vollflächen-Mehrspur-Editor (`ui/components/editorView.js`)
+- Beim Umschalten auf **`Editor`** blendet `appView.js` das komplette 6-Zellen-Grid sowie das Minimier-Dock aus; `editorView.js` füllt den gesamten Arbeitsbereich.
+- **Werkzeugleiste:** `✥ Verschieben`, `✎ Stift`, `⌫ Radierer`, `⬚ Auswahl` (Marquee-Box), daneben **`● Aufnahme`** + **`■ Stopp`** sowie Tab-Umschaltung für **`Spur 1` bis `Spur 4`**.
+- **Sub-Header:** Spur-Instrument (`Cello Audio/Mikro`, `Cello MIDI`, `Klavier MIDI`, `Leitspur`), editierbarer Stücktitel, Spur-Lautstärkeregler sowie **`▶ Audio (…s)`**-Button zum Abhören aufgenommener Spur-Audios.
+- **Dynamisches Notenblatt:** Startet mit **1 leeren Bassschlüssel-Zeile** pro Spur; beim Erreichen des rechten Fensterrands (12. Slot – sowohl per Stift/Verschieben als auch bei Live-Aufnahme) wird automatisch eine weitere Notenzeile darunter angelegt.
+- **Live-Aufnahme (Noten + Audio pro Spur):**
+  - Klick auf `● Aufnahme` startet bei Bedarf das Mikrofon, aktiviert das TopBar-Metronom, zählt **1 Takt** im gewählten Tempo/Taktmaß ein (`Einzählen (4)…`) und startet dann die Aufzeichnung.
+  - Notenerkennung nutzt exakt denselben Geisternoten-Filter & getrimmten Kern-Cent-Algorithmus wie `noteHistory.js` inkl. Dauer-Quantisierung (`1/16` bis `1/1`) am aktuellen BPM-Wert.
+  - Parallel wird das Mikrofon-Audio über `getAudioTapNodes()` spurweise als 16-Bit-WAV-Blob im Speicher aufgezeichnet (grüner Indikatorpunkt auf dem Spur-Tab).
+- **Fußleiste:** Notenwert-Anpassung über **`/2`** und **`x2`** (`1/16`, `1/8`, `1/4`, `1/2`, `1/1`), Halbton-Transposition (`−½ Ton`, `+½ Ton`) und Löschen (`🗑 Löschen` bzw. `Entf`/`Backspace`).
+- Persistenz in `localStorage` (`cellocoach:editorDoc.v2`) + JSON-Import/Export (kompatibel mit exportierten `cellocoach.take.v1`-JSONs).
+
+### D. DSP-Fixes & Antigravity-Testschnittstelle (`core/main.js`, `pitchEngine.js`, `pitchProcessor.worklet.js`, `fingerboard.js`)
+- `fingerboard.js`: Ergonomische Kostenfunktion `fingeringCost()` bevorzugt konsequent die 1. Lage (inkl. ½-Lage & weitem 4. Finger) statt hoher Lagen auf tieferen Saiten.
+- `pitchProcessor.worklet.js` & `pitchEngine.js`: `4096`-Sample-YIN-Fenster (Schrittweite 2, `2048`-RMS-Fenster), korrigierte Subharmonik-Prüfung (`bestTau * mul`), Oktav-Lock und Worklet-Cache-Buster (`?rev=Date.now()`).
+- **Headless-Test-API (`window.__ccTest`):** Direkt inline in `core/main.js` registriert (`runWavUrl`, `runSuite`, `setDspConfig`) für automatisiertes DSP-Tuning mit Antigravity anhand von `fixtures/manifest.json`.
+
+---
+
+## 3. Nächste geplante Schritte / Offene Punkte
+1. **Editor-Playback & Mehrspur-Mix:**
+   - Abspielen aller Spuren (MIDI-Synthese + aufgenommene Spur-WAVs synchron zum Tempo/Transport `▶` / `■`) inkl. mitlaufendem Playhead im Editor und Overdubbing (Hören von Spur 1 während Aufnahme auf Spur 2).
+   - Export/Speichern der aufgenommenen Spur-WAVs zusammen mit den Notendaten als ZIP-Projektpaket.
+2. **Ausbau des „Lernmodus“:**
+   - Eigenes UI-/Grid-Preset für geführte Lektionen & Übungspakete definieren.
+3. **DSP-Feinabstimmung via Antigravity:**
+   - Reale Cello-WAVs in `fixtures/` ablegen und `pitchProcessor.worklet.js` / `timbre.js` gegen `window.__ccTest.runSuite(...)` feinjustieren.
+
+---
+
+## 4. Arbeitsregeln für den neuen Chat
+- **Immer nur 1 Datei pro Nachricht** ausgeben (bei sehr langen Dateien über ~350 Zeilen unaufgefordert in **Teil 1 von 2** und **Teil 2 von 2** aufteilen und jeweils auf „weiter“ warten), damit kein Codefenster abgeschnitten wird.
+- Keine externen Frameworks oder Bundler einführen; strikte Entkopplung über `appState` und `controls` beibehalten.

@@ -1,0 +1,68 @@
+{
+  "schemaVersion": "cellocoach.test-suite.v1",
+  "instrument": "cello",
+  "a4Hz": 440,
+  "defaultOptions": {
+    "monitorVolume": 0.0,
+    "minNoteMs": 110,
+    "gapResetMs": 150,
+    "includeRawFrames": false
+  },
+  "cases": [
+    {
+      "id": "c_g_chromatic_pos1",
+      "label": "Chromatisch 1. Lage auf C- und G-Saite",
+      "url": "./fixtures/c_g_chromatic_pos1.wav",
+      "notes": "Prüft Oktavstabilität auf C#2 sowie Ansprache der leeren G2-Saite und 1.-Lage-Zuordnung.",
+      "expected": [
+        "C2@C2",
+        "C#2@C2",
+        "D2@C2",
+        "D#2@C2",
+        "E2@C2",
+        "F2@C2",
+        "F#2@C2",
+        "G2@G2",
+        "G#2@G2",
+        "A2@G2",
+        "A#2@G2",
+        "B2@G2"
+      ]
+    },
+    {
+      "id": "d_a_chromatic_pos1",
+      "label": "Chromatisch 1. Lage auf D- und A-Saite",
+      "url": "./fixtures/d_a_chromatic_pos1.wav",
+      "notes": "Prüft Saitenzuordnung auf D3 und A3 (keine Fehlzuweisung auf tiefe C2/G2-Saite).",
+      "expected": [
+        "D3@D3",
+        "D#3@D3",
+        "E3@D3",
+        "F3@D3",
+        "F#3@D3",
+        "G3@D3",
+        "G#3@D3",
+        "A3@A3",
+        "A#3@A3",
+        "B3@A3",
+        "C4@A3",
+        "C#4@A3",
+        "D4@A3"
+      ]
+    },
+    {
+      "id": "open_vs_stopped_ambiguous",
+      "label": "Leere Saite vs. 4. Finger (G2, D3, A3)",
+      "url": "./fixtures/open_vs_stopped.wav",
+      "notes": "Prüft TimbreClassifier: jeweils erst 4. Finger auf tieferer Saite, dann leere Saite.",
+      "expected": [
+        "G2@C2",
+        "G2@G2",
+        "D3@G2",
+        "D3@D3",
+        "A3@D3",
+        "A3@A3"
+      ]
+    }
+  ]
+}

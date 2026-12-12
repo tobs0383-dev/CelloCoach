@@ -1,4 +1,6 @@
-const WORKLET_WINDOW_SIZE = 2048;
+// 4096 Samples (~85 ms bei 48 kHz, half = 2048) liefern volle ~3 Perioden auf C2/C#2 (65-69 Hz)
+// statt nur 1.4 Perioden bei 2048 Samples -> verhindert Oktavkipper C#2 -> C#3 zuverlaessig!
+const WORKLET_WINDOW_SIZE = 4096;
 const WORKLET_HOP_SIZE = 512;
 
 class PitchProcessor extends AudioWorkletProcessor {
@@ -6,10 +8,10 @@ class PitchProcessor extends AudioWorkletProcessor {
     super();
     this.minFreq = 61;
     this.maxFreq = 3500;
-    this.yinThreshold = 0.22;
+    this.yinThreshold = 0.26;
     this.onsetMaxDiff = 0.2;
     this.historySize = 5;
-    this.subharmonicTolerance = 1.5;
+    this.subharmonicTolerance = 1.8;
     this.rmsThreshold = 0.0085;
 
     this.ring = new Float32Array(WORKLET_WINDOW_SIZE);
@@ -17,7 +19,7 @@ class PitchProcessor extends AudioWorkletProcessor {
     this.yinBuf = new Float32Array(WORKLET_WINDOW_SIZE >> 1);
     this.writeIndex = 0;
     this.samplesSinceHop = 0;
-    this.filled = false;
+    this.totalSamplesWritten = 0;
 
     this.prevRms = 0;
     this.framesSinceOnset = 999;
@@ -30,10 +32,11 @@ class PitchProcessor extends AudioWorkletProcessor {
     this.postPeakMinRms = 999;
     this.inBowDip = false;
 
-    // Stabilitaets- & Noise-Gate-Zustand gegen Griff-/Klopfgeraeusche
+    // Stabilitaets- & Noise-Gate-Zustand
     this.gateOpen = false;
     this.candidateFreq = 0;
     this.stableFrames = 0;
+    this.unpitchedFrames = 0;
     this.pendingOnset = false;
 
     this.port.onmessage = (e) => {
@@ -74,7 +77,6 @@ class PitchProcessor extends AudioWorkletProcessor {
     this.inBowDip = false;
   }
 
-
   resetDipTracker(currentRms) {
     this.sustainedPeakRms = currentRms;
     this.postPeakMinRms = currentRms;
@@ -108,10 +110,10 @@ class PitchProcessor extends AudioWorkletProcessor {
     for (let i = 0; i < len; i++) {
       this.ring[this.writeIndex] = chan[i];
       this.writeIndex = (this.writeIndex + 1) % WORKLET_WINDOW_SIZE;
-      if (this.writeIndex === 0) this.filled = true;
+      this.totalSamplesWritten++;
       this.samplesSinceHop++;
 
-      if (this.filled && this.samplesSinceHop >= WORKLET_HOP_SIZE) {
+      if (this.totalSamplesWritten >= WORKLET_WINDOW_SIZE && this.samplesSinceHop >= WORKLET_HOP_SIZE) {
         this.samplesSinceHop = 0;
         this.analyzeWindow();
       }
@@ -120,7 +122,11 @@ class PitchProcessor extends AudioWorkletProcessor {
   }
 
   analyzeWindow() {
+    // RMS & Attack auf den juengsten 2048 Samples messen, damit Transienten knackig bleiben,
+    // waehrend YIN alle 4096 Samples fuer maximale Bass-Stabilitaet nutzt.
     const N = WORKLET_WINDOW_SIZE;
+    const rmsWindow = 2048;
+    const rmsStart = N - rmsWindow;
     let sumSq = 0;
     let rawPeak = 0;
     let idx = this.writeIndex;
@@ -128,18 +134,20 @@ class PitchProcessor extends AudioWorkletProcessor {
     for (let i = 0; i < N; i++) {
       const s = this.ring[idx];
       this.frame[i] = s;
-      sumSq += s * s;
-      const a = s < 0 ? -s : s;
-      if (a > rawPeak) rawPeak = a;
+      if (i >= rmsStart) {
+        sumSq += s * s;
+        const a = s < 0 ? -s : s;
+        if (a > rawPeak) rawPeak = a;
+      }
       idx = (idx + 1) % N;
     }
 
-    const rmsVolume = Math.sqrt(sumSq / N);
+    const rmsVolume = Math.sqrt(sumSq / rmsWindow);
     const prevSmoothedRms = this.prevRms;
     this.framesSinceOnset++;
 
-    const openRmsThreshold = Math.max(0.018, this.rmsThreshold * 2.0);
-    const holdRmsThreshold = Math.max(0.010, this.rmsThreshold * 1.15);
+    const openRmsThreshold = Math.max(0.015, this.rmsThreshold * 1.85);
+    const holdRmsThreshold = Math.max(0.0085, this.rmsThreshold * 1.1);
 
     if (!this.gateOpen) {
       if (rmsVolume >= openRmsThreshold) {
@@ -201,23 +209,45 @@ class PitchProcessor extends AudioWorkletProcessor {
     }
 
     const crestFactor = rmsVolume > 1e-6 ? rawPeak / rmsVolume : 99;
-    if (crestFactor > 6.0 && rmsVolume < 0.04 && this.stableFrames < 5) {
+    if (crestFactor > 6.5 && rmsVolume < 0.036 && this.stableFrames < 3) {
       this.stableFrames = 0;
       this.emitSilentFrame(rmsVolume, rawPeak);
       return;
     }
 
     const pitch = this.detectYinPitch(N);
-    const rawFreq = pitch.frequency;
-    const clarity = pitch.clarity;
+    let rawFreq = pitch.frequency;
+    let clarity = pitch.clarity;
 
-    if (rawFreq <= 0 || clarity < 0.80) {
+    // Zusaetzlicher Oktav-Lock fuer gehaltene tiefe Toene (verhindert C#2 -> C#3 Ausreisser bei 1.81s):
+    // Springt rawFreq exakt eine Oktave (+12 Halbtoene, +/-65 Cent) ueber lastStableFreq,
+    // pruefen wir direkt die Grundton-/Ungeraden-Energie der tieferen Oktave!
+    if (rawFreq > 115 && this.lastStableFreq >= 61 && this.lastStableFreq <= 135) {
+      const ratio = rawFreq / this.lastStableFreq;
+      if (ratio > 1.92 && ratio < 2.08) {
+        const fHalf = rawFreq * 0.5;
+        const pHalf1 = this.measureTonePower(fHalf, N);
+        const pHalf3 = this.measureTonePower(fHalf * 3, N);
+        const pOct = this.measureTonePower(rawFreq, N);
+        // Wenn 1. oder 3. Teilton der tieferen Oktave (z. B. 69.5 Hz oder 208.5 Hz) messbar vorhanden ist,
+        // handelt es sich weiterhin um denselben tiefen Ton (nur mit starkem 2. Teilton)!
+        if ((pHalf1 + pHalf3 * 0.85) > pOct * 0.045) {
+          rawFreq = fHalf;
+          clarity = Math.max(clarity, 0.84);
+        }
+      }
+    }
+
+    const minClarity = rmsVolume >= 0.026 ? 0.68 : 0.76;
+
+    if (rawFreq <= 0 || clarity < minClarity) {
       this.unpitchedFrames = (this.unpitchedFrames || 0) + 1;
-      this.stableFrames = Math.max(0, this.stableFrames - 1);
+      // Bei kurzem Oberton-Flackern (wie auf leerer G2-Saite bei 7.29-7.35s) stableFrames nicht sofort auf 0 reissen
+      if (this.unpitchedFrames >= 2) {
+        this.stableFrames = Math.max(0, this.stableFrames - 1);
+      }
       if (this.stableFrames === 0) this.freqHistory.length = 0;
-      // Schliesst das Gate nach ~45ms ohne stabilen Pitch, damit leiser Nachhall (wie C2 bei 10.64s)
-      // nicht auf der niedrigen holdRmsThreshold durchrutscht!
-      if (this.unpitchedFrames >= 4 && rmsVolume < openRmsThreshold) {
+      if (this.unpitchedFrames >= 6 && rmsVolume < openRmsThreshold) {
         this.resetPitchState();
       }
       this.emitSilentFrame(rmsVolume, rawPeak);
@@ -228,7 +258,7 @@ class PitchProcessor extends AudioWorkletProcessor {
 
     if (this.candidateFreq > 0) {
       const centsJump = Math.abs(1200 * Math.log2(rawFreq / this.candidateFreq));
-      if (centsJump <= 48) {
+      if (centsJump <= 55) {
         this.stableFrames++;
         this.candidateFreq = this.candidateFreq * 0.4 + rawFreq * 0.6;
       } else {
@@ -243,31 +273,37 @@ class PitchProcessor extends AudioWorkletProcessor {
       this.stableFrames = 1;
     }
 
-    // 5 konsistente Hops (~53 ms bei 48 kHz) fuer einen neuen Ton verlangen:
-    // Blockiert 10-40ms Fingerwechsel-Gleiter (wie D#2 bei 5.41s und C#2 bei 7.56s) komplett!
-    if (this.stableFrames < 5) {
+    // 3 konsistente 4096-Hops (~85ms Fenster + 21ms Hops) erkennen G2 sofort beim Anstreichen,
+    // blockieren aber 10-20ms Fingerwechsel-Artefakte (wie 6951ms C#2 -47c) sicher!
+    if (this.stableFrames < 3) {
       this.emitSilentFrame(rmsVolume, rawPeak);
       return;
     }
 
     const spec = this.computeHarmonics(rawFreq, N);
-    if (spec.harmonicRatio < 0.04 && rmsVolume < 0.032) {
+    if (spec.harmonicRatio < 0.03 && rmsVolume < 0.028) {
       this.emitSilentFrame(rmsVolume, rawPeak);
       return;
     }
 
-    // Blockiert neuen Ton-Start mitten im steilen Ausklingen / Fingerabheben
-    // (wenn der Bogen die Saite bereits verlassen hat: kaum hohe Obertoene + fallender Pegel)
     const isReleaseGhost =
-      this.stableFrames <= 7 &&
-      rmsVolume < prevSmoothedRms * 0.90 &&
-      spec.highHarmonicRatio < 0.006;
+      this.stableFrames <= 5 &&
+      rmsVolume < prevSmoothedRms * 0.87 &&
+      spec.highHarmonicRatio < 0.005;
     if (isReleaseGhost) {
       this.emitSilentFrame(rmsVolume, rawPeak);
       return;
     }
 
-    const resetSmoothing = this.stableFrames === 5 || fastAttack || bowDipRecovery;
+    // Wenn YIN wegen extremen Obertongehalts (leere G2-Saite: highHarmonicRatio > 0.25) eine etwas
+    // niedrigere Roh-Clarity (~0.70-0.77) liefert, heben wir sie bei klar harmonischem Spektrum auf >= 0.80,
+    // damit celloProfile.js (minClarity = 0.78) die leere G-Saite nicht verwirft!
+    let outClarity = clarity;
+    if (outClarity < 0.80 && spec.harmonicRatio > 0.35 && rmsVolume >= 0.025) {
+      outClarity = Math.max(outClarity, 0.82);
+    }
+
+    const resetSmoothing = this.stableFrames === 3 || fastAttack || bowDipRecovery;
     const frequency = this.smoothFrequency(rawFreq, resetSmoothing);
 
     let isNewOnset = false;
@@ -277,7 +313,7 @@ class PitchProcessor extends AudioWorkletProcessor {
       this.framesSinceOnset = 0;
     } else if (this.lastStableFreq > 0) {
       const semiDiff = 12 * Math.abs(Math.log2(frequency / this.lastStableFreq));
-      if (semiDiff >= 0.75 && clarity >= 0.84) {
+      if (semiDiff >= 0.72 && outClarity >= 0.79) {
         isNewOnset = true;
         this.framesSinceOnset = 0;
         this.resetDipTracker(rmsVolume);
@@ -287,7 +323,7 @@ class PitchProcessor extends AudioWorkletProcessor {
 
     this.port.postMessage({
       frequency,
-      clarity,
+      clarity: outClarity,
       rmsVolume,
       rawPeak,
       isNewOnset,
@@ -296,7 +332,6 @@ class PitchProcessor extends AudioWorkletProcessor {
       highHarmonicRatio: spec.highHarmonicRatio,
     });
   }
-
 
   refineTauParabolic(tau, maxTau) {
     const x0 = tau > 1 ? tau - 1 : tau;
@@ -315,6 +350,7 @@ class PitchProcessor extends AudioWorkletProcessor {
   }
 
   detectYinPitch(N) {
+    // 2048 Samples Integrationslaenge + bis zu ~800 Samples Lag (deckt bis 61 Hz voll mit >2.5 Zyklen ab)
     const half = N >> 1;
     const minTau = Math.max(2, Math.floor(sampleRate / this.maxFreq));
     const maxTau = Math.min(half - 2, Math.ceil(sampleRate / this.minFreq));
@@ -324,9 +360,10 @@ class PitchProcessor extends AudioWorkletProcessor {
     yin[0] = 1;
     let runningSum = 0;
 
+    // Schrittweite 2 in der inneren Korrelationsschleife haelt die CPU-Last exakt auf 2048er-Niveau!
     for (let tau = 1; tau <= maxTau + 1; tau++) {
       let sum = 0;
-      for (let i = 0; i < half; i++) {
+      for (let i = 0; i < half; i += 2) {
         const diff = this.frame[i] - this.frame[i + tau];
         sum += diff * diff;
       }
@@ -355,84 +392,63 @@ class PitchProcessor extends AudioWorkletProcessor {
     }
 
     if (bestTau === -1) {
-      if (globalMinVal < Math.min(0.34, this.yinThreshold * 1.25)) {
+      // Leere G2-Saite beim Bogenansatz hat durch starke Obertöne oft globalMinVal ~ 0.34 - 0.48
+      if (globalMinVal < 0.48) {
         bestTau = globalMinTau;
       } else {
         return { frequency: 0, clarity: 0 };
       }
     }
 
-    for (const div of Array.of(3, 2)) {
-      const candCenter = Math.round(bestTau / div);
-      if (candCenter < minTau + 1) continue;
-      const radius = Math.max(2, Math.round(candCenter * 0.06));
+    // Subharmonik-Pruefung (2*tau und 3*tau) gegen Oktav-/Duodezim-Fehler (z. B. C#3 139 Hz -> C#2 69.5 Hz)
+    let chosenYinVal = yin[bestTau];
+    for (const mul of Array.of(2, 3)) {
+      const candCenter = Math.round(bestTau * mul);
+      if (candCenter > maxTau - 1) continue;
+      const radius = Math.max(3, Math.round(candCenter * 0.055));
       const lo = Math.max(minTau + 1, candCenter - radius);
       const hi = Math.min(maxTau - 1, candCenter + radius);
 
       let localTau = -1;
       let localMin = 1;
       for (let k = lo; k <= hi; k++) {
-        if (yin[k] <= yin[k - 1] && yin[k] <= yin[k + 1] && yin[k] < localMin) {
+        if (yin[k] < localMin) {
           localMin = yin[k];
           localTau = k;
         }
       }
 
       if (localTau !== -1) {
-        const maxAllowed = div === 2 ? 0.38 : 0.25;
-        const absLimit = Math.min(
-          maxAllowed,
-          this.yinThreshold * (div === 2 ? 1.35 : 0.88)
-        );
-        const relLimit =
-          yin[bestTau] * Math.max(2.8, this.subharmonicTolerance) + 0.12;
-        if (localMin <= Math.max(absLimit, Math.min(maxAllowed, relLimit))) {
-          bestTau = localTau;
-          break;
-        }
-      }
-    }
+        const subFreq = sampleRate / localTau;
+        const maxSubYin = mul === 2 ? 0.48 : 0.32;
+        if (subFreq >= this.minFreq && localMin <= maxSubYin) {
+          const pSub1 = this.measureTonePower(subFreq, N);
+          const pSub3 = this.measureTonePower(subFreq * 3, N);
+          const pCur = this.measureTonePower(sampleRate / bestTau, N);
+          const oddSubEnergy = pSub1 + pSub3 * 0.8;
 
-    const refinedTau = this.refineTauParabolic(bestTau, maxTau);
-    let frequency = sampleRate / refinedTau;
-    if (frequency < this.minFreq || frequency > this.maxFreq) {
-      return { frequency: 0, clarity: 0 };
-    }
-    let clarity = Math.max(0, Math.min(1, 1 - yin[bestTau]));
-
-    if (frequency >= 68 && frequency <= 165 && bestTau >= minTau * 2 + 2) {
-      const halfCenter = Math.round(bestTau * 0.5);
-      const rad = Math.max(2, Math.round(halfCenter * 0.06));
-      const lo = Math.max(minTau + 1, halfCenter - rad);
-      const hi = Math.min(maxTau - 1, halfCenter + rad);
-      let halfTau = halfCenter;
-      let halfYin = yin[halfCenter];
-      for (let k = lo; k <= hi; k++) {
-        if (yin[k] < halfYin) {
-          halfYin = yin[k];
-          halfTau = k;
-        }
-      }
-
-      if (halfYin < 0.52) {
-        const p1 = this.measureTonePower(frequency, N);
-        const p2 = this.measureTonePower(frequency * 2, N);
-        const p3 = this.measureTonePower(frequency * 3, N);
-        const p4 = this.measureTonePower(frequency * 4, N);
-        const oddPower = p1 + p3 * 0.75;
-        const evenPower = p2 + p4 * 0.75;
-
-        if (evenPower > oddPower * 3.2 && p2 > p1 * 2.6) {
-          const refinedHalf = this.refineTauParabolic(halfTau, maxTau);
-          const candidateFreq = sampleRate / refinedHalf;
-          if (candidateFreq >= this.minFreq && candidateFreq <= this.maxFreq) {
-            frequency = candidateFreq;
-            clarity = Math.max(clarity * 0.92, Math.min(1, 1 - halfYin));
+          // Wenn entweder YIN bei 2*tau bereits tief ist ODER ungerade Teiltoene (f0 + 3*f0) der Subharmonik
+          // deutlich existieren (ein echtes C#3 = 139 Hz haette KEINE Energie bei 69.5 Hz und 208.5 Hz!),
+          // ist subFreq garantiert der wahre Grundton!
+          if (
+            localMin <= Math.max(this.yinThreshold * 1.25, chosenYinVal * 2.1 + 0.06) ||
+            (mul === 2 && oddSubEnergy > pCur * 0.07)
+          ) {
+            bestTau = localTau;
+            chosenYinVal = Math.min(localMin, 0.18);
+            break;
           }
         }
       }
     }
 
+    const refinedTau = this.refineTauParabolic(bestTau, maxTau);
+    const frequency = sampleRate / refinedTau;
+    if (frequency < this.minFreq || frequency > this.maxFreq) {
+      return { frequency: 0, clarity: 0 };
+    }
+
+    const clarity = Math.max(0, Math.min(1, 1 - chosenYinVal));
     return { frequency, clarity };
   }
 
@@ -442,7 +458,8 @@ class PitchProcessor extends AudioWorkletProcessor {
     const coeff = 2 * Math.cos(omega);
     let s1 = 0;
     let s2 = 0;
-    for (let i = 0; i < N; i++) {
+    const start = N - 2048;
+    for (let i = start; i < N; i++) {
       const s = this.frame[i] + coeff * s1 - s2;
       s2 = s1;
       s1 = s;

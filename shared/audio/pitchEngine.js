@@ -3,6 +3,14 @@ import { appState, EVENTS } from '../../core/appState.js';
 /** @typedef {import('../contracts.js').PitchFrame} PitchFrame */
 /** @typedef {import('../contracts.js').AudioState} AudioState */
 
+// Erzwingt in Firefox/Safari bei jedem Seiten-Reload das frische Laden des AudioWorklet-Moduls
+const WORKLET_CACHE_REV = Date.now();
+function getWorkletModuleUrl() {
+  const url = new URL('./pitchProcessor.worklet.js', import.meta.url);
+  url.searchParams.set('rev', String(WORKLET_CACHE_REV));
+  return url;
+}
+
 let ctx = null;
 let stream = null;
 let node = null;
@@ -24,7 +32,7 @@ const settings = {
   yinThreshold: 0.28,
   onsetMaxDiff: 0.2,
   historySize: 4,
-  subharmonicTolerance: 1.5
+  subharmonicTolerance: 1.8
 };
 let micGain = 3;
 let rmsThreshold = 0.0075;
@@ -428,7 +436,6 @@ function computeWavAnalysisGain(audioBuffer) {
     }
   }
   if (peak < 0.0005) return 1.0;
-  // Ziel-Spitzenpegel ~0.45 garantiert saubere Überschreitung von rmsThreshold ohne Clipping
   return Math.max(1.0, Math.min(12.0, 0.45 / peak));
 }
 
@@ -440,7 +447,7 @@ export async function startPitchEngine(deviceId = '') {
   try {
     const Ctor = globalThis.AudioContext || globalThis.webkitAudioContext;
     ctx = new Ctor({ latencyHint: 'interactive' });
-    await ctx.audioWorklet.addModule(new URL('./pitchProcessor.worklet.js', import.meta.url));
+    await ctx.audioWorklet.addModule(getWorkletModuleUrl());
     source = await createInput(deviceId);
     setupGraphAndWorklet(micGain);
     if (ctx.state === 'suspended') await ctx.resume();
@@ -453,7 +460,6 @@ export async function startPitchEngine(deviceId = '') {
 
 export async function startWavFileEmulation(fileOrBuffer, opts = {}) {
   if (!fileOrBuffer) throw new Error('Keine Audiodatei uebergeben.');
-  // Wichtig: Kein emitState('off') senden, damit Views/Tuner aktiv auf Empfang bleiben!
   if (ctx) {
     await cleanup();
   }
@@ -464,7 +470,7 @@ export async function startWavFileEmulation(fileOrBuffer, opts = {}) {
 
     const Ctor = globalThis.AudioContext || globalThis.webkitAudioContext;
     ctx = new Ctor({ latencyHint: 'interactive' });
-    await ctx.audioWorklet.addModule(new URL('./pitchProcessor.worklet.js', import.meta.url));
+    await ctx.audioWorklet.addModule(getWorkletModuleUrl());
 
     const audioBuffer = await ctx.decodeAudioData(rawBuf);
     const bufSrc = ctx.createBufferSource();
@@ -472,12 +478,10 @@ export async function startWavFileEmulation(fileOrBuffer, opts = {}) {
     wavSource = bufSrc;
     source = bufSrc;
 
-    // Analyse-Pfad automatisch auf optimalen Arbeitspegel heben + sanftere Rauschschwelle fuer saubere WAVs
     const analysisGain = computeWavAnalysisGain(audioBuffer);
     const wavThresh = Math.min(rmsThreshold, 0.004);
     setupGraphAndWorklet(analysisGain, { rmsThreshold: wavThresh });
 
-    // Lautsprecher-Ausgabe direkt von bufSrc (unverstaerkt, damit nichts uebersteuert)
     const monitorGain = ctx.createGain();
     monitorGain.gain.value = Number.isFinite(opts.monitorVolume) ? opts.monitorVolume : 1.0;
     bufSrc.connect(monitorGain);
@@ -490,7 +494,6 @@ export async function startWavFileEmulation(fileOrBuffer, opts = {}) {
     };
 
     if (ctx.state === 'suspended') await ctx.resume();
-    // Zuerst 'on' emittieren, damit alle Note-Pipelines garantiert aktiv sind, bevor der erste Frame kommt
     emitState('on', 'WAV-Emulation aktiv', { mode: 'wav', durationSec: audioBuffer.duration });
     bufSrc.start(0);
     return { durationSec: audioBuffer.duration };
