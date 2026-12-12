@@ -1,10 +1,9 @@
 /**
- * Kompaktes Export-Menue fuer die "Zuletzt gespielt"-Ansicht (shared/export/lastPlayedExportButton.js).
- * - Erkennt das "Zuletzt gespielt"-Element flexibel (auch in <div>, <p>, <label>, <legend> etc.)
- * - Falls die Ansicht erst spaeter per JS gerendert wird, verschiebt ein MutationObserver
- *   den Knopf automatisch dorthin.
- * - Falls kein passender Anker gefunden wird, erscheint nach kurzer Zeit ein dezenter
- *   schwebender "Export"-Knopf unten rechts, damit der Export immer sofort erreichbar ist.
+ * Kompaktes Import- & Export-Menue fuer die "Zuletzt gespielt"-Ansicht
+ * (shared/export/lastPlayedExportButton.js).
+ * - Platziert "⤒ Import" direkt links neben "⤓ Export" im selben Container.
+ * - Erkennt das "Zuletzt gespielt"-Element flexibel (auch spaeter per MutationObserver).
+ * - Falls kein passender Anker gefunden wird, erscheint unten rechts ein Floating-Fallback.
  */
 
 import {
@@ -14,6 +13,12 @@ import {
   downloadTakeIntonationCsv,
   downloadCompleteTakeBundle,
 } from './lastPlayedExporter.js';
+import {
+  startWavFileEmulation,
+  stopPitchEngine,
+  isWavEmulationActive,
+} from '../audio/pitchEngine.js';
+import { appState, EVENTS } from '../../core/appState.js';
 
 const STYLE_ID = 'cc-last-played-export-btn-styles';
 
@@ -26,6 +31,7 @@ function ensureStyles() {
       position: relative;
       display: inline-flex;
       align-items: center;
+      gap: 0.4rem;
       margin-left: 0.5rem;
       z-index: 9999;
       font-family: system-ui, -apple-system, sans-serif;
@@ -35,6 +41,11 @@ function ensureStyles() {
       right: 16px;
       bottom: 16px;
       margin-left: 0;
+    }
+    .cc-exp-group {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
     }
     .cc-exp-trigger {
       display: inline-flex;
@@ -50,7 +61,7 @@ function ensureStyles() {
       color: #f1f5f9;
       cursor: pointer;
       box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
-      transition: background 0.15s, border-color 0.15s;
+      transition: background 0.15s, border-color 0.15s, color 0.15s;
       user-select: none;
     }
     .cc-exp-trigger:hover {
@@ -58,11 +69,20 @@ function ensureStyles() {
       border-color: rgba(56, 189, 248, 0.75);
       color: #ffffff;
     }
+    .cc-exp-trigger.is-emulating {
+      border-color: rgba(168, 85, 247, 0.85);
+      background: rgba(88, 28, 135, 0.75);
+      color: #f3e8ff;
+    }
+    .cc-exp-trigger.is-emulating:hover {
+      background: rgba(107, 33, 168, 0.9);
+      border-color: #c084fc;
+    }
     .cc-exp-popover {
       position: absolute;
       top: calc(100% + 6px);
       right: 0;
-      min-width: 215px;
+      min-width: 220px;
       padding: 0.4rem;
       border-radius: 8px;
       background: #0f172a;
@@ -85,11 +105,16 @@ function ensureStyles() {
       color: #94a3b8;
       border-bottom: 1px solid rgba(148, 163, 184, 0.15);
       margin-bottom: 0.15rem;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 240px;
     }
     .cc-exp-item {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 0.5rem;
       width: 100%;
       text-align: left;
       padding: 0.38rem 0.55rem;
@@ -103,6 +128,10 @@ function ensureStyles() {
     .cc-exp-item:hover:not(:disabled) {
       background: rgba(56, 189, 248, 0.15);
       color: #38bdf8;
+    }
+    .cc-exp-item.is-danger:hover:not(:disabled) {
+      background: rgba(248, 113, 113, 0.15);
+      color: #f87171;
     }
     .cc-exp-item:disabled {
       opacity: 0.42;
@@ -133,9 +162,9 @@ function ensureStyles() {
 export function findLastPlayedSlot() {
   if (typeof document === 'undefined' || !document.body) return null;
 
-  // 1. Explizite Anker-Attribute / IDs
+  // 1. Explizite Anker-Attribute / IDs oder die Toolbar aus noteHistory.js
   const explicit = document.querySelector(
-    '[data-cc-last-played-export], #last-played-export, [data-last-played-header], #last-played-header, #last-played, .last-played'
+    '[data-cc-last-played-export], #last-played-export, [data-last-played-header], #last-played-header, .history__controls, .history__toolbar, #last-played, .last-played'
   );
   if (explicit) return explicit;
 
@@ -147,7 +176,6 @@ export function findLastPlayedSlot() {
     const txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
     if (!txt || txt.length > 48) continue;
     if (txt.includes('zuletzt gespielt')) {
-      // Bevorzuge das tiefste/kleinste Element, das den Titel enthaelt
       if (!best || el.textContent.length <= best.textContent.length) {
         best = el;
       }
@@ -160,51 +188,89 @@ export function findLastPlayedSlot() {
 }
 
 /**
- * Haengt einen kompakten "Export"-Button in die "Zuletzt gespielt"-Ansicht ein
- * (mit automatischem Floating-Fallback unten rechts, falls das Panel noch nicht im DOM ist).
+ * Haengt die kompakten "Import"- und "Export"-Buttons nebeneinander in die
+ * "Zuletzt gespielt"-Ansicht ein (Import direkt links neben Export).
  */
-export function mountLastPlayedExportButton({ target = null, getTake, onOpenInEditor = null }) {
+export function mountLastPlayedExportButton({ target = null, getTake, onOpenInEditor = null, onImportWav = null } = {}) {
   if (typeof document === 'undefined') return { refresh: () => {}, destroy: () => {} };
 
   const mountNow = () => {
     ensureStyles();
 
+    let lastWavFile = null;
+    let lastWavDurationSec = 0;
+
     const wrap = document.createElement('div');
     wrap.className = 'cc-exp-wrap';
     wrap.innerHTML = `
-      <button type="button" class="cc-exp-trigger" title="Aufnahme exportieren (MIDI, Audio, Intonation)">
-        <span>⤓ Export</span>
-      </button>
-      <div class="cc-exp-popover" role="menu">
-        <div class="cc-exp-meta" data-exp-meta>Keine Aufnahme</div>
-        <button type="button" class="cc-exp-item" data-exp-act="midi">
-          <span>MIDI + Intonation</span><small>.mid</small>
+      <div class="cc-exp-group" data-group="import">
+        <button type="button" class="cc-exp-trigger" data-imp-trigger title="WAV-Aufnahme importieren &amp; als Mikrofon-Signal abspielen">
+          <span data-imp-label>⤒ Import</span>
         </button>
-        <button type="button" class="cc-exp-item" data-exp-act="wav">
-          <span>Audio-Mitschnitt</span><small>.wav</small>
+        <input type="file" data-imp-file accept=".wav,audio/wav,audio/x-wav" style="display:none;" />
+        <div class="cc-exp-popover" data-imp-popover role="menu">
+          <div class="cc-exp-meta" data-imp-meta>WAV-Mikrofon-Emulation</div>
+          <button type="button" class="cc-exp-item" data-imp-act="pick">
+            <span>WAV-Datei öffnen…</span><small>.wav</small>
+          </button>
+          <button type="button" class="cc-exp-item" data-imp-act="replay" disabled>
+            <span>Erneut abspielen</span><small>↻</small>
+          </button>
+          <div class="cc-exp-sep"></div>
+          <button type="button" class="cc-exp-item is-danger" data-imp-act="stop" disabled>
+            <span>Emulation stoppen</span><small>■</small>
+          </button>
+          <div class="cc-exp-toast" data-imp-toast></div>
+        </div>
+      </div>
+
+      <div class="cc-exp-group" data-group="export">
+        <button type="button" class="cc-exp-trigger" data-exp-trigger title="Aufnahme exportieren (MIDI, Audio, Intonation)">
+          <span>⤓ Export</span>
         </button>
-        <button type="button" class="cc-exp-item" data-exp-act="json">
-          <span>Intonationsdaten</span><small>.json</small>
-        </button>
-        <button type="button" class="cc-exp-item" data-exp-act="csv">
-          <span>Intonations-Tabelle</span><small>.csv</small>
-        </button>
-        <div class="cc-exp-sep"></div>
-        <button type="button" class="cc-exp-item" data-exp-act="bundle" style="font-weight:600;">
-          <span>Alles herunterladen</span><small>3x</small>
-        </button>
-        <button type="button" class="cc-exp-item" data-exp-act="editor">
-          <span>In Editor öffnen</span><small>→</small>
-        </button>
-        <div class="cc-exp-toast" data-exp-toast></div>
+        <div class="cc-exp-popover" data-exp-popover role="menu">
+          <div class="cc-exp-meta" data-exp-meta>Keine Aufnahme</div>
+          <button type="button" class="cc-exp-item" data-exp-act="midi">
+            <span>MIDI + Intonation</span><small>.mid</small>
+          </button>
+          <button type="button" class="cc-exp-item" data-exp-act="wav">
+            <span>Audio-Mitschnitt</span><small>.wav</small>
+          </button>
+          <button type="button" class="cc-exp-item" data-exp-act="json">
+            <span>Intonationsdaten</span><small>.json</small>
+          </button>
+          <button type="button" class="cc-exp-item" data-exp-act="csv">
+            <span>Intonations-Tabelle</span><small>.csv</small>
+          </button>
+          <div class="cc-exp-sep"></div>
+          <button type="button" class="cc-exp-item" data-exp-act="bundle" style="font-weight:600;">
+            <span>Alles herunterladen</span><small>3x</small>
+          </button>
+          <button type="button" class="cc-exp-item" data-exp-act="editor">
+            <span>In Editor öffnen</span><small>→</small>
+          </button>
+          <div class="cc-exp-toast" data-exp-toast></div>
+        </div>
       </div>
     `;
 
-    const triggerBtn = wrap.querySelector('.cc-exp-trigger');
-    const popover = wrap.querySelector('.cc-exp-popover');
-    const metaEl = wrap.querySelector('[data-exp-meta]');
-    const toastEl = wrap.querySelector('[data-exp-toast]');
-    const actionBtns = wrap.querySelectorAll('[data-exp-act]');
+    // --- Import-Elemente ---
+    const impTrigger = wrap.querySelector('[data-imp-trigger]');
+    const impLabel = wrap.querySelector('[data-imp-label]');
+    const impFileInput = wrap.querySelector('[data-imp-file]');
+    const impPopover = wrap.querySelector('[data-imp-popover]');
+    const impMeta = wrap.querySelector('[data-imp-meta]');
+    const impToast = wrap.querySelector('[data-imp-toast]');
+    const impBtnPick = wrap.querySelector('[data-imp-act="pick"]');
+    const impBtnReplay = wrap.querySelector('[data-imp-act="replay"]');
+    const impBtnStop = wrap.querySelector('[data-imp-act="stop"]');
+
+    // --- Export-Elemente ---
+    const expTrigger = wrap.querySelector('[data-exp-trigger]');
+    const expPopover = wrap.querySelector('[data-exp-popover]');
+    const expMeta = wrap.querySelector('[data-exp-meta]');
+    const expToast = wrap.querySelector('[data-exp-toast]');
+    const expActionBtns = wrap.querySelectorAll('[data-exp-act]');
 
     function placeButton() {
       let host = typeof target === 'string' ? document.querySelector(target) : target;
@@ -221,16 +287,52 @@ export function mountLastPlayedExportButton({ target = null, getTake, onOpenInEd
       return false;
     }
 
-    function showToast(msg, isError = false) {
-      toastEl.textContent = msg;
-      toastEl.classList.toggle('is-error', isError);
-      toastEl.style.display = 'block';
+    function showToast(el, msg, isError = false) {
+      if (!el) return;
+      el.textContent = msg;
+      el.classList.toggle('is-error', isError);
+      el.style.display = 'block';
       setTimeout(() => {
-        toastEl.style.display = 'none';
+        el.style.display = 'none';
       }, 2800);
     }
 
+    function refreshImportState() {
+      const running = isWavEmulationActive();
+      impTrigger.classList.toggle('is-emulating', running);
+      impLabel.textContent = running ? '■ WAV läuft' : '⤒ Import';
+      impBtnReplay.disabled = !lastWavFile;
+      impBtnStop.disabled = !running;
+
+      if (running && lastWavFile) {
+        const dur = lastWavDurationSec > 0 ? ` (${lastWavDurationSec.toFixed(1)} s)` : '';
+        impMeta.textContent = `Aktiv: ${lastWavFile.name}${dur}`;
+      } else if (lastWavFile) {
+        impMeta.textContent = `Bereit: ${lastWavFile.name}`;
+      } else {
+        impMeta.textContent = 'WAV-Mikrofon-Emulation';
+      }
+    }
+
+    async function runWavImport(file) {
+      if (!file) return;
+      try {
+        lastWavFile = file;
+        impMeta.textContent = `Lade ${file.name}…`;
+        const res = await startWavFileEmulation(file);
+        lastWavDurationSec = res?.durationSec || 0;
+        if (typeof onImportWav === 'function') onImportWav(file, res);
+        refreshImportState();
+        showToast(impToast, `Spielt ab (${lastWavDurationSec.toFixed(1)} s)`);
+      } catch (err) {
+        refreshImportState();
+        showToast(impToast, err?.message || 'WAV-Import fehlgeschlagen', true);
+      }
+    }
+
     function refresh() {
+      refreshImportState();
+
       const take = typeof getTake === 'function' ? getTake() : null;
       const hasFrames = Boolean(take?.frames?.length);
       const hasNotes = Boolean(take?.notes?.length);
@@ -238,14 +340,14 @@ export function mountLastPlayedExportButton({ target = null, getTake, onOpenInEd
       const hasAny = hasFrames || hasAudio;
 
       if (!hasAny) {
-        metaEl.textContent = 'Noch keine Daten aufgezeichnet';
+        expMeta.textContent = 'Noch keine Daten aufgezeichnet';
       } else {
         const sec = ((take.durationMs || 0) / 1000).toFixed(1);
         const notes = take.notes?.length ?? 0;
-        metaEl.textContent = `${sec} s · ${notes} Noten bereit`;
+        expMeta.textContent = `${sec} s · ${notes} Noten bereit`;
       }
 
-      actionBtns.forEach((btn) => {
+      expActionBtns.forEach((btn) => {
         const act = btn.getAttribute('data-exp-act');
         if (act === 'midi') btn.disabled = !hasNotes;
         else if (act === 'wav') btn.disabled = !hasAudio;
@@ -254,44 +356,89 @@ export function mountLastPlayedExportButton({ target = null, getTake, onOpenInEd
       });
     }
 
-    triggerBtn.addEventListener('click', (e) => {
+    // --- Popover-Steuerung (Import & Export schliessen sich gegenseitig) ---
+    impTrigger.addEventListener('click', (e) => {
       e.stopPropagation();
-      const willOpen = !popover.classList.contains('is-open');
-      if (willOpen) refresh();
-      popover.classList.toggle('is-open', willOpen);
+      expPopover.classList.remove('is-open');
+      const willOpen = !impPopover.classList.contains('is-open');
+      if (willOpen) refreshImportState();
+      impPopover.classList.toggle('is-open', willOpen);
     });
 
-    popover.addEventListener('click', (e) => e.stopPropagation());
-    const onDocClick = () => popover.classList.remove('is-open');
+    expTrigger.addEventListener('click', (e) => {
+      e.stopPropagation();
+      impPopover.classList.remove('is-open');
+      const willOpen = !expPopover.classList.contains('is-open');
+      if (willOpen) refresh();
+      expPopover.classList.toggle('is-open', willOpen);
+    });
+
+    impPopover.addEventListener('click', (e) => e.stopPropagation());
+    expPopover.addEventListener('click', (e) => e.stopPropagation());
+
+    const onDocClick = () => {
+      impPopover.classList.remove('is-open');
+      expPopover.classList.remove('is-open');
+    };
     document.addEventListener('click', onDocClick);
 
-    actionBtns.forEach((btn) => {
+    // --- Import-Aktionen ---
+    impBtnPick.addEventListener('click', () => {
+      impFileInput.value = '';
+      impFileInput.click();
+    });
+
+    impFileInput.addEventListener('change', async () => {
+      const file = impFileInput.files && impFileInput.files.item(0);
+      impFileInput.value = '';
+      if (!file) return;
+      await runWavImport(file);
+    });
+
+    impBtnReplay.addEventListener('click', async () => {
+      if (!lastWavFile) return;
+      await runWavImport(lastWavFile);
+    });
+
+    impBtnStop.addEventListener('click', async () => {
+      if (!isWavEmulationActive()) return;
+      await stopPitchEngine();
+      refreshImportState();
+      showToast(impToast, 'Emulation gestoppt');
+    });
+
+    // Audio-Status-Listener, damit sich der Button automatisch zuruecksetzt, wenn die WAV zu Ende ist
+    const onAudioState = () => refreshImportState();
+    const unsubAudio = appState?.on ? appState.on(EVENTS.AUDIO_STATE, onAudioState) : null;
+
+    // --- Export-Aktionen ---
+    expActionBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         const act = btn.getAttribute('data-exp-act');
         const take = typeof getTake === 'function' ? getTake() : null;
         try {
           if (act === 'midi') {
             downloadTakeMidi(take, { includePitchBend: true });
-            showToast('MIDI exportiert');
+            showToast(expToast, 'MIDI exportiert');
           } else if (act === 'wav') {
             downloadTakeAudioWav(take);
-            showToast('WAV exportiert');
+            showToast(expToast, 'WAV exportiert');
           } else if (act === 'json') {
             downloadTakeIntonationJson(take);
-            showToast('JSON exportiert');
+            showToast(expToast, 'JSON exportiert');
           } else if (act === 'csv') {
             downloadTakeIntonationCsv(take, 'frames');
-            showToast('CSV exportiert');
+            showToast(expToast, 'CSV exportiert');
           } else if (act === 'bundle') {
             downloadCompleteTakeBundle(take);
-            showToast('Paket wird geladen...');
+            showToast(expToast, 'Paket wird geladen...');
           } else if (act === 'editor') {
             if (typeof onOpenInEditor === 'function') onOpenInEditor(take);
-            showToast('An Editor übergeben');
-            popover.classList.remove('is-open');
+            showToast(expToast, 'An Editor übergeben');
+            expPopover.classList.remove('is-open');
           }
         } catch (err) {
-          showToast(err.message || 'Export fehlgeschlagen', true);
+          showToast(expToast, err.message || 'Export fehlgeschlagen', true);
         }
       });
     });
@@ -313,6 +460,8 @@ export function mountLastPlayedExportButton({ target = null, getTake, onOpenInEd
       refresh,
       destroy: () => {
         if (obs) obs.disconnect();
+        if (typeof unsubAudio === 'function') unsubAudio();
+        else if (appState?.off) appState.off(EVENTS.AUDIO_STATE, onAudioState);
         document.removeEventListener('click', onDocClick);
         wrap.remove();
       },

@@ -1,13 +1,5 @@
 /**
  * SessionRecorder fuer CelloCoach (shared/export/sessionRecorder.js).
- * Zeichnet waehrend des Spielens parallel auf:
- * 1. Kontinuierliche Intonations-Frames (Zeitverlauf, Frequenz, Cents, RMS, Saite, Timbre)
- * 2. Segmentierte Noten-Events (Start/Ende, MIDI-Note, mittlere Cents-Abweichung, Saite, Leersaite/Gegriffen)
- *    -> Direkt als kanonisches Datenmodell fuer den spaeteren Editor-Modus nutzbar!
- * 3. Stille-pausierender Audio-Ringpuffer (Float32 PCM) fuer kompakten WAV-Export:
- *    - Pausiert nach 2 Sekunden Stille, damit der Puffer nicht mit Stille ueberschrieben wird.
- *    - Haelt 150 ms Pre-Roll fuer saubere Bogenansaetze bereit.
- *    - Schneidet stille Enden beim Export automatisch bis auf 200 ms Ausklingzeit ab.
  */
 
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
@@ -34,20 +26,16 @@ export class SilenceAwareRingBuffer {
     keepTailMs = 200
   ) {
     this.sampleRate = sampleRate || 48000;
-
-    // Haupt-Ringpuffer (z. B. 60 Sekunden)
     this.capacity = Math.max(1, Math.floor(this.sampleRate * maxSeconds));
     this.buffer = new Float32Array(this.capacity);
     this.writeIndex = 0;
     this.filled = false;
 
-    // Pre-Roll-Puffer (fuer den Bogenansatz)
     this.preRollSize = Math.max(1, Math.floor((this.sampleRate * preRollMs) / 1000));
     this.preRoll = new Float32Array(this.preRollSize);
     this.preRollIndex = 0;
     this.preRollFilled = false;
 
-    // Nachlauf (2 Sekunden) & Auskling-Rest beim Export
     this.hangoverSamples = Math.floor((this.sampleRate * hangoverMs) / 1000);
     this.keepTailSamples = Math.floor((this.sampleRate * keepTailMs) / 1000);
     this.hangoverLeft = 0;
@@ -117,10 +105,6 @@ export class SilenceAwareRingBuffer {
     this.preRollFilled = false;
   }
 
-  /**
-   * Gibt das Audio chronologisch zurueck und schneidet Stille am Ende ab.
-   * @returns {Float32Array}
-   */
   getAudio() {
     let raw;
     if (!this.filled) {
@@ -170,18 +154,6 @@ function computeChunkRms(samples) {
 }
 
 export class SessionRecorder {
-  /**
-   * @param {object} [options]
-   * @param {number} [options.maxDurationSec=300] Maximale Aufnahmedauer fuer Frames/Noten (Default 5 Min)
-   * @param {number} [options.audioRingSeconds=60] Groesse des Audio-Ringpuffers in Sekunden (Default 60 s)
-   * @param {number} [options.preRollMs=150] Pre-Roll fuer den Bogenansatz in ms
-   * @param {number} [options.hangoverMs=2000] Stille-Nachlauf vor Pause in ms
-   * @param {number} [options.keepTailMs=200] Auskling-Rest beim Abschneiden der End-Stille in ms
-   * @param {number} [options.silenceRmsThreshold=0.008] RMS-Schwelle fuer Stille-Erkennung im Audio-Tap
-   * @param {number} [options.minNoteDurationMs=75] Minimale Dauer einer erkannten Note (filtert kurze Glitches)
-   * @param {number} [options.releaseGapMs=65] Toleranzluecke bei kurzem Pitch-Aussetzer innerhalb derselben Note
-   * @param {number} [options.a4Hz=440] Kammerton
-   */
   constructor(options = {}) {
     this.maxDurationSec = options.maxDurationSec ?? 300;
     this.audioRingSeconds = options.audioRingSeconds ?? 60;
@@ -190,8 +162,10 @@ export class SessionRecorder {
     this.keepTailMs = options.keepTailMs ?? 200;
     this.silenceRmsThreshold = options.silenceRmsThreshold ?? 0.008;
 
-    this.minNoteDurationMs = options.minNoteDurationMs ?? 75;
-    this.releaseGapMs = options.releaseGapMs ?? 65;
+    this.minNoteDurationMs = options.minNoteDurationMs ?? 150;
+    this.minBowStrokeMs = options.minBowStrokeMs ?? 260;
+    // 85ms ueberbrueckt kurze 2-3 Frame Pitch-Dropouts mitten im selben Bogenstrich
+    this.releaseGapMs = options.releaseGapMs ?? 85;
     this.a4Hz = options.a4Hz ?? 440;
 
     this.isRecording = false;
@@ -200,9 +174,7 @@ export class SessionRecorder {
     this.sampleRate = 48000;
     this.bpm = options.bpm ?? 90;
 
-    /** @type {Array<object>} */
     this.frames = [];
-    /** @type {Array<object>} */
     this.notes = [];
 
     this._audioRing = new SilenceAwareRingBuffer(
@@ -214,15 +186,14 @@ export class SessionRecorder {
     );
 
     this._activeNote = null;
+    this._pendingSwitchFrame = null;
     this._lastPitchPerfMs = 0;
 
-    // WebAudio Tap-Nodes fuer Live-Audio-Mitschnitt
     this._audioCtx = null;
     this._tapProcessor = null;
     this._silentGain = null;
     this._sourceNode = null;
 
-    /** Letzte abgeschlossene Session ("Zuletzt gespielt") */
     this.lastTake = null;
   }
 
@@ -259,13 +230,11 @@ export class SessionRecorder {
     return computeChunkRms(chunk) >= this.silenceRmsThreshold;
   }
 
-  /**
-   * Leert Noten, Frames und den Audio-Ringpuffer (z. B. fuer den "Leeren"-Button).
-   */
   clear() {
     this.frames = [];
     this.notes = [];
     this._activeNote = null;
+    this._pendingSwitchFrame = null;
     this.lastTake = null;
     this._lastPitchPerfMs = 0;
     if (this._audioRing) {
@@ -273,14 +242,11 @@ export class SessionRecorder {
     }
   }
 
-  /**
-   * Startet eine neue Session-Aufnahme.
-   * @param {object} [audioTap] Optional: { audioContext: AudioContext, sourceNode: AudioNode }
-   */
   start(audioTap = null) {
     this.frames = [];
     this.notes = [];
     this._activeNote = null;
+    this._pendingSwitchFrame = null;
     this._lastPitchPerfMs = 0;
 
     if (audioTap?.audioContext?.sampleRate) {
@@ -297,11 +263,6 @@ export class SessionRecorder {
     }
   }
 
-  /**
-   * Haengt einen PCM-Mitschnitt mit Stille-pausierendem Ringpuffer an einen WebAudio-Knoten.
-   * @param {AudioContext} audioContext
-   * @param {AudioNode} sourceNode
-   */
   attachAudioTap(audioContext, sourceNode) {
     this.detachAudioTap();
     if (!audioContext || !sourceNode) return;
@@ -330,11 +291,6 @@ export class SessionRecorder {
     this._silentGain = silent;
   }
 
-  /**
-   * Alternative fuer Worklet-Direkt-Chunks: Falls das AudioWorklet PCM-Bloecke per Port sendet.
-   * @param {Float32Array} pcmChunk
-   * @param {number} [sampleRate]
-   */
   pushAudioChunk(pcmChunk, sampleRate) {
     if (!this.isRecording || !pcmChunk || !pcmChunk.length) return;
     if (sampleRate) this._ensureAudioRing(sampleRate);
@@ -366,9 +322,30 @@ export class SessionRecorder {
   }
 
   /**
-   * Nimmt einen analysierten Pitch-Frame (aus celloProfile.analyzeFrame) entgegen.
-   * @param {object} frame
+   * Ergaenzt Saite & Timbre im juengsten Frame, falls INSTRUMENT_NOTE im selben Tick
+   * direkt nach PITCH_FRAME emittiert wurde.
    */
+  enrichLatestFrame({ midi, stringName, timbreClass } = {}) {
+    if (!this.isRecording || !this.frames.length) return;
+    const last = this.frames[this.frames.length - 1];
+    if (!last.hasPitch || last.midi !== midi) return;
+
+    if (!last.stringName && stringName) {
+      last.stringName = stringName;
+      if (this._activeNote && this._activeNote.midi === midi) {
+        this._activeNote.stringVotes[stringName] =
+          (this._activeNote.stringVotes[stringName] || 0) + 1;
+      }
+    }
+    if (!last.timbreClass && timbreClass) {
+      last.timbreClass = timbreClass;
+      if (this._activeNote && this._activeNote.midi === midi) {
+        this._activeNote.timbreVotes[timbreClass] =
+          (this._activeNote.timbreVotes[timbreClass] || 0) + 1;
+      }
+    }
+  }
+
   pushPitchFrame(frame) {
     if (!this.isRecording || !frame) return;
 
@@ -392,6 +369,7 @@ export class SessionRecorder {
     const cleanFrame = {
       tMs,
       hasPitch,
+      isNewOnset: Boolean(frame.isNewOnset),
       frequency: hasPitch ? Number(frame.frequency.toFixed(3)) : 0,
       midi: hasPitch ? midi : null,
       noteName: hasPitch ? (frame.noteName || midiToNoteName(midi)) : null,
@@ -412,45 +390,117 @@ export class SessionRecorder {
 
   _segmentNote(cleanFrame, nowPerfMs) {
     if (!cleanFrame.hasPitch || cleanFrame.midi === null) {
-      if (this._activeNote && (nowPerfMs - this._lastPitchPerfMs) >= this.releaseGapMs) {
-        this._finalizeActiveNote();
+      this._pendingSwitchFrame = null;
+      if (this._activeNote) {
+        // Auch unpitched Bogenwechsel-Frames senken das RMS-Tal!
+        if (cleanFrame.rms > 0 && cleanFrame.rms < this._activeNote.valleyRms) {
+          this._activeNote.valleyRms = cleanFrame.rms;
+        }
+        if ((nowPerfMs - this._lastPitchPerfMs) >= this.releaseGapMs) {
+          this._finalizeActiveNote();
+        }
       }
       return;
     }
 
+    const pitchGapMs = this._lastPitchPerfMs > 0 ? (nowPerfMs - this._lastPitchPerfMs) : 0;
     this._lastPitchPerfMs = nowPerfMs;
 
     if (!this._activeNote) {
+      this._pendingSwitchFrame = null;
       this._startNewActiveNote(cleanFrame);
       return;
     }
 
     if (cleanFrame.midi === this._activeNote.midi) {
+      this._pendingSwitchFrame = null;
       const a = this._activeNote;
-      a.endMs = cleanFrame.tMs;
-      a.frameCount += 1;
-      a.centsSum += cleanFrame.cents;
-      a.centsMin = Math.min(a.centsMin, cleanFrame.cents);
-      a.centsMax = Math.max(a.centsMax, cleanFrame.cents);
-      a.rmsPeak = Math.max(a.rmsPeak, cleanFrame.rms);
-      a.rmsSum += cleanFrame.rms;
-      a.freqSum += cleanFrame.frequency;
-      if (cleanFrame.stringName) {
-        a.stringVotes[cleanFrame.stringName] = (a.stringVotes[cleanFrame.stringName] || 0) + 1;
+      const noteAgeMs = cleanFrame.tMs - a.startMs;
+
+      // Echte Bogenwechsel-Erkennung auf demselben Ton:
+      // Ein laufender Ton wird NUR getrennt, wenn NACH einem Peak ein echtes RMS-Tal
+      // (< 48% des bisherigen Strich-Peaks) durchlaufen wurde ODER ein harter Akzent-Sprung vorliegt!
+      const hadRealBowDip =
+        a.rmsPeak >= 0.030 &&
+        a.valleyRms <= a.rmsPeak * 0.48;
+      const recoveredFromDip =
+        hadRealBowDip &&
+        cleanFrame.rms >= Math.max(0.024, a.valleyRms * 1.55) &&
+        (cleanFrame.rms - a.valleyRms) >= 0.014;
+
+      const sharpReattackAccent =
+        cleanFrame.isNewOnset &&
+        ((a.valleyRms <= a.rmsPeak * 0.60 && cleanFrame.rms >= a.valleyRms * 1.35) ||
+          (cleanFrame.rms >= a.lastRms * 1.55 && (cleanFrame.rms - a.lastRms) >= 0.030));
+
+      const gapReattack =
+        pitchGapMs >= 50 &&
+        a.rmsPeak >= 0.028 &&
+        a.valleyRms <= a.rmsPeak * 0.55 &&
+        cleanFrame.rms >= a.valleyRms * 1.40;
+
+      const isBowChange =
+        noteAgeMs >= this.minBowStrokeMs &&
+        (recoveredFromDip || sharpReattackAccent || gapReattack);
+
+      if (isBowChange) {
+        this._finalizeActiveNote(a.endMs);
+        this._startNewActiveNote(cleanFrame);
+        return;
       }
-      if (cleanFrame.timbreClass) {
-        a.timbreVotes[cleanFrame.timbreClass] = (a.timbreVotes[cleanFrame.timbreClass] || 0) + 1;
-      }
-      a.pitchCurve.push({
-        dtMs: cleanFrame.tMs - a.startMs,
-        cents: cleanFrame.cents,
-        freq: cleanFrame.frequency,
-        rms: cleanFrame.rms,
-      });
+
+      this._appendFrameToActiveNote(a, cleanFrame);
     } else {
-      this._finalizeActiveNote(cleanFrame.tMs);
-      this._startNewActiveNote(cleanFrame);
+      // 2-Frame-Bestaetigung fuer neuen MIDI-Ton:
+      // Verhindert, dass ein einzelner 10ms-Uebergangs-Frame beim Fingerwechsel (z. B. D2 -> 1x D#2 -> E2)
+      // die laufende Note zerreisst oder als Geister-Onset startet.
+      if (
+        this._pendingSwitchFrame &&
+        this._pendingSwitchFrame.midi === cleanFrame.midi
+      ) {
+        const firstSwitchFrame = this._pendingSwitchFrame;
+        this._pendingSwitchFrame = null;
+        this._finalizeActiveNote(firstSwitchFrame.tMs);
+        this._startNewActiveNote(firstSwitchFrame);
+        this._appendFrameToActiveNote(this._activeNote, cleanFrame);
+      } else {
+        this._pendingSwitchFrame = cleanFrame;
+      }
     }
+  }
+
+  _appendFrameToActiveNote(a, cleanFrame) {
+    a.endMs = cleanFrame.tMs;
+    a.frameCount += 1;
+    a.centsSum += cleanFrame.cents;
+    a.centsMin = Math.min(a.centsMin, cleanFrame.cents);
+    a.centsMax = Math.max(a.centsMax, cleanFrame.cents);
+    if (cleanFrame.rms > a.rmsPeak) {
+      a.rmsPeak = cleanFrame.rms;
+      // Neues Hoch im Crescendo zieht das nachfolgende Tal mit nach oben!
+      a.valleyRms = cleanFrame.rms;
+    } else if (cleanFrame.rms < a.valleyRms) {
+      a.valleyRms = cleanFrame.rms;
+    }
+    a.lastRms = cleanFrame.rms;
+    a.rmsSum += cleanFrame.rms;
+    a.freqSum += cleanFrame.frequency;
+
+    const voteWeight = a.frameCount >= 2 && a.frameCount <= 16 ? 2 : 1;
+    if (cleanFrame.stringName) {
+      a.stringVotes[cleanFrame.stringName] =
+        (a.stringVotes[cleanFrame.stringName] || 0) + voteWeight;
+    }
+    if (cleanFrame.timbreClass) {
+      a.timbreVotes[cleanFrame.timbreClass] =
+        (a.timbreVotes[cleanFrame.timbreClass] || 0) + voteWeight;
+    }
+    a.pitchCurve.push({
+      dtMs: cleanFrame.tMs - a.startMs,
+      cents: cleanFrame.cents,
+      freq: cleanFrame.frequency,
+      rms: cleanFrame.rms,
+    });
   }
 
   _startNewActiveNote(cleanFrame) {
@@ -469,6 +519,9 @@ export class SessionRecorder {
       centsMin: cleanFrame.cents,
       centsMax: cleanFrame.cents,
       rmsPeak: cleanFrame.rms,
+      valleyRms: cleanFrame.rms,
+      lastRms: cleanFrame.rms,
+      firstRms: cleanFrame.rms,
       rmsSum: cleanFrame.rms,
       freqSum: cleanFrame.frequency,
       targetMidi: cleanFrame.targetMidi,
@@ -487,12 +540,35 @@ export class SessionRecorder {
 
     const endMs = forcedEndMs !== null ? Math.max(a.endMs, forcedEndMs) : a.endMs;
     const durationMs = Math.max(20, endMs - a.startMs);
-    if (durationMs < this.minNoteDurationMs) return;
 
-    const meanCents = Number((a.centsSum / a.frameCount).toFixed(2));
-    const meanFreq = Number((a.freqSum / a.frameCount).toFixed(3));
+    if (durationMs < this.minNoteDurationMs || a.frameCount < 5) return;
+
     const meanRms = Number((a.rmsSum / a.frameCount).toFixed(5));
+    const meanCents = Number((a.centsSum / a.frameCount).toFixed(2));
+    const centsSpread = a.centsMax - a.centsMin;
 
+    // 1) Leise Griff-/Saitenberuehrungsgeraeusche aussortieren
+    if (a.rmsPeak < 0.022 || meanRms < 0.013) return;
+
+    // 2) Perkussive Klopf-Impulse (Fingerklopfen auf dem Griffbrett ohne Bogen-Sustain)
+    const isPercussiveTap =
+      durationMs < 340 &&
+      a.rmsPeak < 0.045 &&
+      a.lastRms <= a.rmsPeak * 0.45 &&
+      meanRms < 0.022;
+    if (isPercussiveTap) return;
+
+    // 3) Kurze Absetz-/Nachschwing-Artefakte mit rein fallendem RMS
+    const isShortDecayArtifact =
+      durationMs < 230 &&
+      a.rmsPeak < 0.034 &&
+      a.lastRms <= a.firstRms * 0.72;
+    if (isShortDecayArtifact) return;
+
+    // 4) Kurze Rutscher / Kratzer mit stark schwankender Tonhoehe (> 45 Cents Streuung)
+    if (durationMs < 320 && centsSpread > 45 && meanRms < 0.030) return;
+
+    const meanFreq = Number((a.freqSum / a.frameCount).toFixed(3));
     const normVel = Math.min(1, Math.sqrt(a.rmsPeak) * 2.8);
     const velocity = Math.max(25, Math.min(127, Math.round(25 + normVel * 102)));
 
@@ -529,13 +605,8 @@ export class SessionRecorder {
     });
   }
 
-  /**
-   * Beendet die Aufnahme, liest den Audio-Ringpuffer aus und speichert das Take-Objekt
-   * als `lastTake` (direkt bereit fuer Export UND Editor-Uebernahme).
-   * @param {object} [meta]
-   * @returns {object}
-   */
   stop(meta = {}) {
+    this._pendingSwitchFrame = null;
     if (this._activeNote) {
       const lastT = this.frames.length ? this.frames[this.frames.length - 1].tMs : 0;
       this._finalizeActiveNote(lastT);
@@ -552,9 +623,6 @@ export class SessionRecorder {
     return this.lastTake;
   }
 
-  /**
-   * Liefert einen aktuellen Snapshot (auch bei laufender Aufnahme oder von `lastTake`).
-   */
   getSnapshot(meta = {}) {
     if (!this.isRecording && this.lastTake) {
       return this.lastTake;
@@ -611,10 +679,6 @@ export class SessionRecorder {
     };
   }
 
-  /**
-   * Konvertiert das letzte Take direkt in ein Editor-Projekt-Objekt.
-   * @param {object} [take]
-   */
   toEditorProject(take = null) {
     const src = take || this.getSnapshot();
     if (!src) return null;

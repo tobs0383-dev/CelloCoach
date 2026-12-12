@@ -2,12 +2,6 @@
  * Vollautomatische Verdrahtung zwischen Event-Bus (appState), PitchEngine,
  * SessionRecorder und dem kleinen "Export"-Knopf im "Zuletzt gespielt"-Fenster
  * (shared/export/initLastPlayedExport.js).
- *
- * Fix v2:
- * - Verhindert den 1-Frame-Versatz bei schnellen Tonwechseln (MIDI & Cents werden immer
- *   direkt aus der aktuellen Frame-Frequenz berechnet; INSTRUMENT_NOTE steuert Saite & Timbre
- *   nur dann bei, wenn die MIDI-Note uebereinstimmt).
- * - Korrigierte Saiten-Reihenfolge (0=C2, 1=G2, 2=D3, 3=A3).
  */
 
 import { appState, EVENTS } from '../../core/appState.js';
@@ -16,13 +10,19 @@ import { SessionRecorder, freqToMidiFloat, midiToNoteName } from './sessionRecor
 import { transferTakeToEditor } from './lastPlayedExporter.js';
 import { mountLastPlayedExportButton } from './lastPlayedExportButton.js';
 
-const STRING_NAMES_LOW_TO_HIGH = ['C2', 'G2', 'D3', 'A3'];
+// Cello-Konvention aus fingerboard.js: 1 = A3, 2 = D3, 3 = G2, 4 = C2
+const CELLO_STRING_BY_INDEX = {
+  1: 'A3',
+  2: 'D3',
+  3: 'G2',
+  4: 'C2',
+};
 
 function resolveStringName(note) {
   if (!note) return null;
   if (note.stringName) return note.stringName;
   if (Number.isFinite(note.stringIndex)) {
-    return STRING_NAMES_LOW_TO_HIGH[note.stringIndex] || `S${note.stringIndex}`;
+    return CELLO_STRING_BY_INDEX[note.stringIndex] || `S${note.stringIndex}`;
   }
   return null;
 }
@@ -53,6 +53,12 @@ export function initLastPlayedExport(options = {}) {
     offs.push(
       appState.on(EVENTS.INSTRUMENT_NOTE, (note) => {
         latestNote = note;
+        // Falls PITCH_FRAME im selben Tick vor INSTRUMENT_NOTE lief, letzten Frame nachreichern
+        recorder.enrichLatestFrame({
+          midi: note.midi,
+          stringName: resolveStringName(note),
+          timbreClass: note.isOpenString ? 'open' : 'stopped',
+        });
       })
     );
   }
@@ -66,7 +72,7 @@ export function initLastPlayedExport(options = {}) {
         }
         if (!recorder.isRecording) return;
 
-        const hasPitch = Boolean(frame.frequency > 0 && frame.clarity >= 0.65);
+        const hasPitch = Boolean(frame.frequency > 0 && frame.clarity >= 0.75);
         let midi = null;
         let cents = 0;
         let noteName = null;
@@ -78,7 +84,6 @@ export function initLastPlayedExport(options = {}) {
           noteName = midiToNoteName(midi);
         }
 
-        // INSTRUMENT_NOTE nur zuordnen, wenn sie zeitlich UND zur aktuellen MIDI-Note passt
         const matchNote =
           hasPitch &&
           latestNote &&
@@ -89,6 +94,7 @@ export function initLastPlayedExport(options = {}) {
 
         recorder.pushPitchFrame({
           hasPitch,
+          isNewOnset: Boolean(frame.isNewOnset),
           frequency: frame.frequency,
           midi,
           noteName,

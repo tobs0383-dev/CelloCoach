@@ -8,6 +8,7 @@ let stream = null;
 let node = null;
 let source = null;
 let mockOsc = null;
+let wavSource = null;
 let gainNode = null;
 let hpNode = null;
 let shelfNode = null;
@@ -28,27 +29,24 @@ const settings = {
 let micGain = 3;
 let rmsThreshold = 0.0075;
 
-/** Letzte Roh-Pegel (vor Vorverstärker) für Gain-/Rauschberechnung. */
-const recent = [];
+const recent = Array.of();
 const RECENT_MAX = 150;
 let noiseCapture = null;
 let sampleCapture = null;
 let signalWaiter = null;
 let activeAbort = null;
 
-/**
- * Liefert den aktuellen AudioContext und Eingangs-GainNode fuer den SessionRecorder-Mitschnitt.
- * @returns {{audioContext: AudioContext, sourceNode: AudioNode}|null}
- */
 export function getAudioTapNodes() {
   if (!ctx || !gainNode || ctx.state === 'closed') return null;
   return { audioContext: ctx, sourceNode: gainNode };
 }
 
-/** @param {'on'|'off'|'error'} status @param {string} [message] */
-function emitState(status, message) {
-  /** @type {AudioState} */
-  const state = { status, timestamp: performance.now() };
+export function isWavEmulationActive() {
+  return Boolean(wavSource);
+}
+
+function emitState(status, message, extra = null) {
+  const state = { status, timestamp: performance.now(), ...(extra || {}) };
   if (message) state.message = message;
   appState.emit(EVENTS.AUDIO_STATE, state);
 }
@@ -82,10 +80,6 @@ function pushWorkletConfig() {
   });
 }
 
-/**
- * Konfiguriert Vorfilterkette und YIN-Parameter (partiell, wirkt auch bei laufender Engine).
- * @param {object} [opts]
- */
 export function configurePreFilters(opts = {}) {
   const o = opts || {};
   if (finite(o.hpFreq)) settings.hpFreq = Math.max(10, Math.min(500, Number(o.hpFreq)));
@@ -103,36 +97,32 @@ export function configurePreFilters(opts = {}) {
   pushWorkletConfig();
 }
 
-/** @param {number} v Vorverstärkung (0.5..15). */
 export function setMicGain(v) {
   micGain = Math.max(0.5, Math.min(15, Number(v) || 1));
-  if (gainNode && ctx) gainNode.gain.setValueAtTime(micGain, ctx.currentTime);
+  if (gainNode && ctx && !wavSource) {
+    gainNode.gain.setValueAtTime(micGain, ctx.currentTime);
+  }
 }
 
-/** @returns {number} Aktuelle Vorverstärkung. */
 export function getMicGain() {
   return micGain;
 }
 
-/** Setzt die Stille-Schwelle direkt. @param {number} v */
 export function setRmsThreshold(v) {
   rmsThreshold = Math.max(0.002, Math.min(0.1, Number(v) || 0.0075));
   pushWorkletConfig();
 }
 
-/** @returns {number} Aktuelle Stille-Schwelle. */
 export function getRmsThreshold() {
   return rmsThreshold;
 }
 
-/** Unterdrückt Pitch-Ausgabe (frequency 0) für ms Millisekunden (z. B. während Referenztönen). */
 export function suppressPitchForMs(ms = 380) {
   const dur = Math.max(0, Number(ms) || 0);
   if (!dur || !node) return;
   node.port.postMessage({ type: 'suppress', ms: dur });
 }
 
-/** Schaltet das Mikrofon bei Referenzton-Wiedergabe stumm / wieder frei. */
 export function setMicMuted(muted) {
   if (muted) {
     suppressPitchForMs(8000);
@@ -141,7 +131,6 @@ export function setMicMuted(muted) {
   }
 }
 
-/** Bricht laufende Kalibrierungs-Aufnahmen sauber ab (z. B. beim Schließen des Dialogs). */
 export function abortCalibrationCapture() {
   if (activeAbort) {
     const fn = activeAbort;
@@ -153,39 +142,30 @@ export function abortCalibrationCapture() {
   noiseCapture = null;
 }
 
-/**
- * Listet verfügbare Audio-Eingabegeräte auf (für Mikrofon-Auswahl im UI).
- * @returns {Promise<MediaDeviceInfo[]>}
- */
 export async function listAudioInputDevices() {
-  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return [];
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return Array.of();
   try {
     const devices = await navigator.mediaDevices.enumerateDevices();
     return devices.filter((d) => d.kind === 'audioinput');
   } catch {
-    return [];
+    return Array.of();
   }
 }
 
-/**
- * Misst den Rauschpegel (95. Perzentil des RMS nach Vorverstärker) und setzt die Stille-Schwelle.
- * @param {number} [durationMs]
- * @returns {Promise<number>} Rauschpegel (RMS)
- */
 export function calibrateNoiseFloor(durationMs = 2000) {
   abortCalibrationCapture();
   return new Promise((resolve) => {
-    noiseCapture = [];
+    noiseCapture = Array.of();
     let done = false;
     const finish = (aborted) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       if (activeAbort === abortFn) activeAbort = null;
-      const s = aborted ? [] : (noiseCapture || []).slice().sort((a, b) => a - b);
+      const s = aborted ? Array.of() : (noiseCapture || Array.of()).slice().sort((a, b) => a - b);
       noiseCapture = null;
       if (s.length === 0) { resolve(0); return; }
-      const p95 = s[Math.min(s.length - 1, Math.floor(s.length * 0.95))];
+      const p95 = s.at(Math.min(s.length - 1, Math.floor(s.length * 0.95)));
       rmsThreshold = Math.max(0.004, Math.min(0.08, Number((p95 * 1.45).toFixed(4))));
       pushWorkletConfig();
       resolve(p95);
@@ -200,9 +180,9 @@ export function waitForAudioSignal({ settleMs = 350, timeoutMs = 45000, onTick =
   abortCalibrationCapture();
   return new Promise((resolve) => {
     const started = performance.now();
-    const settleRms = [];
-    const settlePeaks = [];
-    const seedBuffer = [];
+    const settleRms = Array.of();
+    const settlePeaks = Array.of();
+    const seedBuffer = Array.of();
     let baselineReady = false;
     let ambientRms = 0.0005;
     let ambientPeak = 0.002;
@@ -218,7 +198,7 @@ export function waitForAudioSignal({ settleMs = 350, timeoutMs = 45000, onTick =
       if (tickId) clearInterval(tickId);
       if (activeAbort === abortFn) activeAbort = null;
       signalWaiter = null;
-      resolve({ aborted: false, timedOut: false, detected: false, seedRecords: [], ...res });
+      resolve({ aborted: false, timedOut: false, detected: false, seedRecords: Array.of(), ...res });
     };
 
     const abortFn = () => finalize({ aborted: true });
@@ -241,8 +221,8 @@ export function waitForAudioSignal({ settleMs = 350, timeoutMs = 45000, onTick =
         baselineReady = true;
         const sr = settleRms.slice().sort((a, b) => a - b);
         const sp = settlePeaks.slice().sort((a, b) => a - b);
-        if (sr.length) ambientRms = sr[Math.floor(sr.length * 0.7)] || 0.0005;
-        if (sp.length) ambientPeak = sp[Math.floor(sp.length * 0.8)] || 0.002;
+        if (sr.length) ambientRms = sr.at(Math.floor(sr.length * 0.7)) || 0.0005;
+        if (sp.length) ambientPeak = sp.at(Math.floor(sp.length * 0.8)) || 0.002;
       }
       const hasTonal = frequency > 0 && clarity >= 0.65;
       const hasJump = rawRms >= Math.max(0.0018, ambientRms * 2.35) && rawPeak >= Math.max(0.006, ambientPeak * 1.9);
@@ -271,10 +251,10 @@ export function waitForAudioSignal({ settleMs = 350, timeoutMs = 45000, onTick =
   });
 }
 
-export function captureAudioSampleWindow(durationMs = 2500, onTick = null, seedRecords = []) {
+export function captureAudioSampleWindow(durationMs = 2500, onTick = null, seedRecords = Array.of()) {
   abortCalibrationCapture();
   return new Promise((resolve) => {
-    sampleCapture = Array.isArray(seedRecords) ? seedRecords.slice() : [];
+    sampleCapture = Array.isArray(seedRecords) ? seedRecords.slice() : Array.of();
     const started = performance.now();
     let done = false;
     const tickId = onTick ? setInterval(() => {
@@ -287,7 +267,7 @@ export function captureAudioSampleWindow(durationMs = 2500, onTick = null, seedR
       clearTimeout(timer);
       if (tickId) clearInterval(tickId);
       if (activeAbort === abortFn) activeAbort = null;
-      const out = aborted ? [] : (sampleCapture || []).slice();
+      const out = aborted ? Array.of() : (sampleCapture || Array.of()).slice();
       sampleCapture = null;
       if (!aborted && onTick) onTick(durationMs, durationMs);
       resolve(out);
@@ -309,17 +289,17 @@ export function computeOptimalGain(opts = {}) {
   let recommendedThresh = rmsThreshold;
 
   if (rms.length > 0) {
-    const p90 = rms[Math.min(rms.length - 1, Math.floor(rms.length * 0.9))];
+    const p90 = rms.at(Math.min(rms.length - 1, Math.floor(rms.length * 0.9)));
     const weak = p90 < 0.0006;
     let ideal = weak ? 8 : 0.155 / p90;
-    const p95Peak = peaks.length ? peaks[Math.min(peaks.length - 1, Math.floor(peaks.length * 0.95))] : p90 * 2.5;
+    const p95Peak = peaks.length ? peaks.at(Math.min(peaks.length - 1, Math.floor(peaks.length * 0.95))) : p90 * 2.5;
     if (p95Peak > 0.002) ideal = Math.min(ideal, Math.max(1, 0.78 / p95Peak));
     gain = Math.max(1, Math.min(12, Math.round(ideal * 2) / 2));
 
     if (Array.isArray(opts?.quietRecords) && opts.quietRecords.length) {
       const q = opts.quietRecords.map((r) => r.rawRms).filter(Number.isFinite).sort((a, b) => a - b);
       if (q.length) {
-        const p80Quiet = q[Math.min(q.length - 1, Math.floor(q.length * 0.8))];
+        const p80Quiet = q.at(Math.min(q.length - 1, Math.floor(q.length * 0.8)));
         const playPost = p90 * gain;
         const noisePost = p80Quiet * gain;
         const maxSafe = playPost > 0.02 ? playPost * 0.42 : 0.06;
@@ -339,7 +319,7 @@ async function requestMicStream(deviceId = '') {
     throw new Error('Mikrofon-API erfordert HTTPS oder localhost.');
   }
   const raw = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
-  const candidates = [];
+  const candidates = Array.of();
   if (deviceId) {
     candidates.push({ audio: { deviceId: { exact: deviceId }, ...raw, channelCount: 1 } });
     candidates.push({ audio: { deviceId: { exact: deviceId }, ...raw } });
@@ -385,70 +365,143 @@ async function createInput(deviceId = '') {
   return ctx.createMediaStreamSource(stream);
 }
 
-/** Startet Mikrofon und Analyse. @param {string} [deviceId] */
+function setupGraphAndWorklet(initialGain, customWorkletConfig = null) {
+  gainNode = ctx.createGain();
+  gainNode.gain.value = initialGain;
+  hpNode = ctx.createBiquadFilter();
+  hpNode.type = 'highpass';
+  shelfNode = ctx.createBiquadFilter();
+  shelfNode.type = 'lowshelf';
+  lpNode = ctx.createBiquadFilter();
+  lpNode.type = 'lowpass';
+  hpNode.frequency.value = settings.hpFreq;
+  shelfNode.frequency.value = settings.shelfFreq;
+  shelfNode.gain.value = settings.shelfGain;
+  lpNode.frequency.value = settings.lpFreq;
+
+  node = new AudioWorkletNode(ctx, 'pitch-processor', { numberOfInputs: 1, numberOfOutputs: 0 });
+  recent.length = 0;
+  node.port.onmessage = (e) => {
+    const d = e.data;
+    const effectiveGain = Math.max(0.1, gainNode ? gainNode.gain.value : micGain);
+    const rawRms = d.rmsVolume / effectiveGain;
+    const rawPeak = (d.rawPeak || 0) / effectiveGain;
+    recent.push({ rawRms, rawPeak });
+    if (recent.length > RECENT_MAX) recent.shift();
+    if (noiseCapture) noiseCapture.push(d.rmsVolume);
+    if (sampleCapture) sampleCapture.push({ rawRms, rawPeak });
+    if (signalWaiter) {
+      signalWaiter({ rawRms, rawPeak, frequency: d.frequency, clarity: d.clarity, rmsVolume: d.rmsVolume });
+    }
+    const frame = {
+      timestamp: performance.now(),
+      frequency: d.frequency,
+      clarity: d.clarity,
+      rmsVolume: d.rmsVolume,
+      isNewOnset: d.isNewOnset,
+      spectralCentroid: d.spectralCentroid,
+      harmonicRatio: d.harmonicRatio,
+      highHarmonicRatio: d.highHarmonicRatio ?? 0
+    };
+    appState.emit(EVENTS.PITCH_FRAME, frame);
+  };
+  pushWorkletConfig();
+  if (customWorkletConfig && node) {
+    node.port.postMessage({ type: 'config', ...customWorkletConfig });
+  }
+  source.connect(gainNode);
+  gainNode.connect(hpNode);
+  hpNode.connect(shelfNode);
+  shelfNode.connect(lpNode);
+  lpNode.connect(node);
+}
+
+function computeWavAnalysisGain(audioBuffer) {
+  let peak = 0;
+  const numCh = audioBuffer.numberOfChannels || 1;
+  for (let ch = 0; ch < numCh; ch++) {
+    const data = audioBuffer.getChannelData(ch);
+    const step = Math.max(1, Math.floor(data.length / 24000));
+    for (let i = 0; i < data.length; i += step) {
+      const a = Math.abs(data.at(i) || 0);
+      if (a > peak) peak = a;
+    }
+  }
+  if (peak < 0.0005) return 1.0;
+  // Ziel-Spitzenpegel ~0.45 garantiert saubere Überschreitung von rmsThreshold ohne Clipping
+  return Math.max(1.0, Math.min(12.0, 0.45 / peak));
+}
+
 export async function startPitchEngine(deviceId = '') {
+  if (ctx && wavSource) {
+    await cleanup();
+  }
   if (ctx) return;
   try {
     const Ctor = globalThis.AudioContext || globalThis.webkitAudioContext;
     ctx = new Ctor({ latencyHint: 'interactive' });
     await ctx.audioWorklet.addModule(new URL('./pitchProcessor.worklet.js', import.meta.url));
     source = await createInput(deviceId);
-
-    gainNode = ctx.createGain();
-    gainNode.gain.value = micGain;
-    hpNode = ctx.createBiquadFilter();
-    hpNode.type = 'highpass';
-    shelfNode = ctx.createBiquadFilter();
-    shelfNode.type = 'lowshelf';
-    lpNode = ctx.createBiquadFilter();
-    lpNode.type = 'lowpass';
-    hpNode.frequency.value = settings.hpFreq;
-    shelfNode.frequency.value = settings.shelfFreq;
-    shelfNode.gain.value = settings.shelfGain;
-    lpNode.frequency.value = settings.lpFreq;
-
-    node = new AudioWorkletNode(ctx, 'pitch-processor', { numberOfInputs: 1, numberOfOutputs: 0 });
-    recent.length = 0;
-    node.port.onmessage = (e) => {
-      const d = e.data;
-      const g = Math.max(0.1, micGain);
-      const rawRms = d.rmsVolume / g;
-      const rawPeak = (d.rawPeak || 0) / g;
-      recent.push({ rawRms, rawPeak });
-      if (recent.length > RECENT_MAX) recent.shift();
-      if (noiseCapture) noiseCapture.push(d.rmsVolume);
-      if (sampleCapture) sampleCapture.push({ rawRms, rawPeak });
-      if (signalWaiter) {
-        signalWaiter({ rawRms, rawPeak, frequency: d.frequency, clarity: d.clarity, rmsVolume: d.rmsVolume });
-      }
-      /** @type {PitchFrame} */
-      const frame = {
-        timestamp: performance.now(),
-        frequency: d.frequency,
-        clarity: d.clarity,
-        rmsVolume: d.rmsVolume,
-        isNewOnset: d.isNewOnset,
-        spectralCentroid: d.spectralCentroid,
-        harmonicRatio: d.harmonicRatio,
-        highHarmonicRatio: d.highHarmonicRatio ?? 0
-      };
-      appState.emit(EVENTS.PITCH_FRAME, frame);
-    };
-    pushWorkletConfig();
-    source.connect(gainNode);
-    gainNode.connect(hpNode);
-    hpNode.connect(shelfNode);
-    shelfNode.connect(lpNode);
-    lpNode.connect(node);
+    setupGraphAndWorklet(micGain);
     if (ctx.state === 'suspended') await ctx.resume();
-    emitState('on');
+    emitState('on', undefined, { mode: 'mic' });
   } catch (err) {
     await cleanup();
     emitState('error', err && err.name ? `${err.name}: ${err.message}` : String(err));
   }
 }
 
-/** Stoppt Mikrofon und Analyse. */
+export async function startWavFileEmulation(fileOrBuffer, opts = {}) {
+  if (!fileOrBuffer) throw new Error('Keine Audiodatei uebergeben.');
+  // Wichtig: Kein emitState('off') senden, damit Views/Tuner aktiv auf Empfang bleiben!
+  if (ctx) {
+    await cleanup();
+  }
+  try {
+    const rawBuf = fileOrBuffer instanceof ArrayBuffer
+      ? fileOrBuffer.slice(0)
+      : await fileOrBuffer.arrayBuffer();
+
+    const Ctor = globalThis.AudioContext || globalThis.webkitAudioContext;
+    ctx = new Ctor({ latencyHint: 'interactive' });
+    await ctx.audioWorklet.addModule(new URL('./pitchProcessor.worklet.js', import.meta.url));
+
+    const audioBuffer = await ctx.decodeAudioData(rawBuf);
+    const bufSrc = ctx.createBufferSource();
+    bufSrc.buffer = audioBuffer;
+    wavSource = bufSrc;
+    source = bufSrc;
+
+    // Analyse-Pfad automatisch auf optimalen Arbeitspegel heben + sanftere Rauschschwelle fuer saubere WAVs
+    const analysisGain = computeWavAnalysisGain(audioBuffer);
+    const wavThresh = Math.min(rmsThreshold, 0.004);
+    setupGraphAndWorklet(analysisGain, { rmsThreshold: wavThresh });
+
+    // Lautsprecher-Ausgabe direkt von bufSrc (unverstaerkt, damit nichts uebersteuert)
+    const monitorGain = ctx.createGain();
+    monitorGain.gain.value = Number.isFinite(opts.monitorVolume) ? opts.monitorVolume : 1.0;
+    bufSrc.connect(monitorGain);
+    monitorGain.connect(ctx.destination);
+
+    bufSrc.onended = () => {
+      if (wavSource === bufSrc) {
+        cleanup().then(() => emitState('off', undefined, { mode: 'wav-ended' }));
+      }
+    };
+
+    if (ctx.state === 'suspended') await ctx.resume();
+    // Zuerst 'on' emittieren, damit alle Note-Pipelines garantiert aktiv sind, bevor der erste Frame kommt
+    emitState('on', 'WAV-Emulation aktiv', { mode: 'wav', durationSec: audioBuffer.duration });
+    bufSrc.start(0);
+    return { durationSec: audioBuffer.duration };
+  } catch (err) {
+    await cleanup();
+    const msg = err && err.message ? err.message : String(err);
+    emitState('error', `WAV-Import fehlgeschlagen: ${msg}`);
+    throw err;
+  }
+}
+
 export async function stopPitchEngine() {
   await cleanup();
   emitState('off');
@@ -460,10 +513,17 @@ export function isPitchEngineRunning() {
 
 async function cleanup() {
   abortCalibrationCapture();
+  if (wavSource) {
+    const ws = wavSource;
+    wavSource = null;
+    ws.onended = null;
+    try { ws.stop(); } catch {}
+    try { ws.disconnect(); } catch {}
+  }
   try { source && source.disconnect(); } catch {}
   if (mockOsc) { try { mockOsc.stop(); } catch {} }
   if (node) node.port.onmessage = null;
   if (stream) stream.getTracks().forEach((t) => t.stop());
   if (ctx) { try { await ctx.close(); } catch {} }
-  ctx = stream = node = source = mockOsc = gainNode = hpNode = shelfNode = lpNode = null;
+  ctx = stream = node = source = mockOsc = wavSource = gainNode = hpNode = shelfNode = lpNode = null;
 }

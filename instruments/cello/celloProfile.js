@@ -107,16 +107,23 @@ export function createCelloAnalyzer({
   bus = appState,
   a4 = CELLO_DEFAULT_A4,
   minClarity = 0.78,
-  maxTargetCentDeviation = 0, // 0 = freies Spiel erlaubt jeden Ton; >0 = verwirft wilde Ausreißer
+  maxTargetCentDeviation = 0,
   timbre = {}
 } = {}) {
   const classifier = new TimbreClassifier(timbre);
   let target = null;
   let lastMidi = null;
+  let strokePeakRms = 0;
+  let strokeValleyRms = 0;
 
   /** @param {import('../../shared/contracts.js').PitchFrame} frame */
   function analyze(frame) {
-    if (!frame || !(frame.frequency > 0) || frame.clarity < minClarity) return null;
+    if (!frame || !(frame.frequency > 0) || frame.clarity < minClarity) {
+      if (frame && frame.rmsVolume >= 0 && frame.rmsVolume < strokeValleyRms) {
+        strokeValleyRms = frame.rmsVolume;
+      }
+      return null;
+    }
     const midiFloat = frequencyToMidiFloat(frame.frequency, a4);
     const midi = Math.round(midiFloat);
     if (midi < MIDI_MIN - 1 || midi > MIDI_MAX) return null;
@@ -126,8 +133,24 @@ export function createCelloAnalyzer({
       if (targetCents > maxTargetCentDeviation) return null;
     }
 
-    if (frame.isNewOnset || midi !== lastMidi) classifier.reset();
+    const rms = frame.rmsVolume || 0;
+    const bowReattack =
+      strokePeakRms >= 0.030 &&
+      strokeValleyRms <= Math.min(0.042, strokePeakRms * 0.38) &&
+      rms >= Math.max(0.024, strokeValleyRms * 1.55);
+
+    if (frame.isNewOnset || midi !== lastMidi || bowReattack) {
+      classifier.reset();
+      strokePeakRms = rms;
+      strokeValleyRms = rms;
+    } else if (rms > strokePeakRms) {
+      strokePeakRms = rms;
+      strokeValleyRms = rms;
+    } else if (rms < strokeValleyRms) {
+      strokeValleyRms = rms;
+    }
     lastMidi = midi;
+
 
     // Timbre nur bei mehrdeutigen Tönen (leer vs. 4. Finger) relevant.
     const t = classifier.update(frame);
@@ -139,13 +162,16 @@ export function createCelloAnalyzer({
       ? frame.clarity * (0.5 + 0.5 * t.certainty)
       : frame.clarity;
 
-    return {
+        return {
       instrumentId: 'cello',
       noteName: midiToNoteName(midi),
       octave: midiToOctave(midi),
       midi,
       frequency: frame.frequency,
       centsDeviation: centsBetween(frame.frequency, midi, a4),
+      rmsVolume: rms,
+      clarity: frame.clarity,
+      isNewOnset: Boolean(frame.isNewOnset || bowReattack),
       stringIndex: fingering.stringIndex,
       position: fingering.position,
       finger: fingering.finger,
@@ -154,6 +180,7 @@ export function createCelloAnalyzer({
       confidence,
       timestamp: frame.timestamp
     };
+
   }
 
   function feedback(note) {

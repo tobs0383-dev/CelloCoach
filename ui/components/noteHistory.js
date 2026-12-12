@@ -3,13 +3,23 @@ import { h } from './dom.js';
 
 const SVG_NS = ['http:', '', 'www.w3.org', '2000', 'svg'].join('/');
 const MAX_NOTES = 12;
-const PAUSE_RESET_MS = 450;
-const ONSET_COOLDOWN_MS = 240;
+
+// Abgestimmt auf SessionRecorder & reale Cello-Tonleiter-Messdaten
+const PAUSE_RESET_MS = 145;          // Stille-Lücke, ab der derselbe Ton neu gesetzt wird
+const CANDIDATE_MAX_GAP_MS = 95;     // Überbrückt kurze YIN-Clarity-Lücken im Attack (z. B. 70ms auf leerer G-Saite)
+const MIN_CONFIRM_MS = 110;          // Mindestdauer (~10-11 Frames), eliminiert 10-40ms Geisternoten wie C#2
+const MIN_CONFIRM_FRAMES = 6;        // Mindestanzahl echter Pitch-Frames vor Anzeige
+const MIN_BOW_STROKE_MS = 260;       // Mindestabstand für Bogenwechsel auf demselben Ton
+const MIN_NOTE_PEAK_RMS = 0.022;     // Ignoriert leisen Nachhall / Saitenentlastung
+const CORE_RMS_RATIO = 0.50;         // Nur Frames >= 50% Peak-RMS zählen zum tragenden Tonkern
 
 // Diatonische Stufen pro Halbton innerhalb einer Oktave (C=0, D=1, E=2, F=3, G=4, A=5, B=6)
 const SEMI_TO_STEP = [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6];
 const SEMI_IS_SHARP = [false, true, false, true, false, false, true, false, true, false, true, false];
-const NOTE_INDEX = { C: 0, 'C#': 1, Db: 1, D: 2, 'D#': 3, Eb: 3, E: 4, F: 5, 'F#': 6, Gb: 6, G: 7, 'G#': 8, Ab: 8, A: 9, 'A#': 10, Bb: 10, B: 11, H: 11 };
+const NOTE_INDEX = {
+  C: 0, 'C#': 1, Db: 1, D: 2, 'D#': 3, Eb: 3, E: 4,
+  F: 5, 'F#': 6, Gb: 6, G: 7, 'G#': 8, Ab: 8, A: 9, 'A#': 10, Bb: 10, B: 11, H: 11
+};
 const STRING_NAMES_CELLO = { 1: 'A', 2: 'D', 3: 'G', 4: 'C' };
 
 // Referenz-Stufe für die UNTERSTE Notenlinie (Linie 1):
@@ -58,16 +68,85 @@ function classifyIntonation(cents) {
   return 'bad';
 }
 
+/**
+ * Berechnet den eingeschwungenen Kern-Cent-Wert eines Tons:
+ * - Überspringt die ersten Einschwing-Frames (Attack-Drift z. B. D2 -22c).
+ * - Filtert leise Auskling-Frames (< 50% Peak-RMS, z. B. A2 Fingerabheben -29c).
+ * - Schneidet per 25%-Quantil-Trimming beidseitig verbleibende Absetz-Schnalzer (z. B. D2 +33c) ab.
+ * - Mittelt den Kern RMS²-gewichtet.
+ */
+function computeStableCoreCents(samples, peakRms) {
+  if (!samples || samples.length === 0) return 0;
+  if (samples.length <= 2) {
+    return Math.round(samples[samples.length - 1].cents);
+  }
+
+  const skipAttack = samples.length >= 12 ? 4 : samples.length >= 6 ? 2 : 1;
+  const postAttack = samples.slice(skipAttack);
+
+  const rmsFloor = peakRms > 0 ? peakRms * CORE_RMS_RATIO : 0;
+  let core = rmsFloor > 0
+    ? postAttack.filter((s) => s.rms >= rmsFloor)
+    : postAttack;
+
+  if (core.length < 4) {
+    core = postAttack;
+  }
+
+  let working = core;
+  if (core.length >= 6) {
+    const sorted = core.slice().sort((a, b) => a.cents - b.cents);
+    const trim = Math.max(1, Math.floor(sorted.length * 0.25));
+    if (sorted.length - trim * 2 >= 2) {
+      working = sorted.slice(trim, sorted.length - trim);
+    }
+  }
+
+  let weightedSum = 0;
+  let weightTotal = 0;
+  for (const s of working) {
+    const r = s.rms > 0 ? s.rms : 0.02;
+    const w = r * r * (s.confidence || 0.9);
+    weightedSum += s.cents * w;
+    weightTotal += w;
+  }
+
+  const mean = weightTotal > 0
+    ? weightedSum / weightTotal
+    : working.reduce((acc, s) => acc + s.cents, 0) / working.length;
+
+  return Math.round(mean);
+}
+
+function formatStringLabel(note) {
+  if (note.instrumentId === 'cello' && note.stringIndex) {
+    const sName = STRING_NAMES_CELLO[note.stringIndex];
+    return sName ? `${sName}-${lang.string || 'Saite'}` : `S${note.stringIndex}`;
+  }
+  if (note.stringIndex != null) {
+    return `S${note.stringIndex}`;
+  }
+  return '';
+}
+
 export function createNoteHistory() {
   /** @type {Array<object>} */
   const entries = [];
   let clefMode = 'bass'; // 'bass' | 'treble' | 'auto'
-  let lastNoteTime = 0;
-  let lastMidi = null;
-  let pendingNewOnset = false;
-  let lastOnsetAcceptedAt = 0;
 
-  // Header mit Schlüssel-Umschalter & Leeren-Button
+  let activeTracker = null;
+  let candidate = null;
+  let pendingNewOnset = false;
+  let lastOnsetTimestamp = -Infinity;
+  let latestFrameRms = 0;
+  let unpitchedGapMs = 0;
+  let lastFrameTimestamp = null;
+  // Auto-Erkennung der Timestamp-Einheit (ms vs. Sekunden)
+  // WICHTIG: performance.now() oder Date.now() sind immer in ms!
+  // AudioContext.currentTime startet bei < 1e4 und hat kleine Deltas (~0.010s).
+  let timestampUnitScale = null;
+  let prevRawTimestamp = null;
+
   const titleEl = h('h2', { class: 'card__title history__title' }, lang.historyTitle);
 
   const btnBass = h('button', { type: 'button', class: 'btn btn--ghost btn--xs is-active' }, lang.clefBass || '𝄢 Bass');
@@ -88,7 +167,11 @@ export function createNoteHistory() {
   btnAuto.addEventListener('click', () => setClef('auto'));
   btnClear.addEventListener('click', () => {
     entries.length = 0;
-    lastMidi = null;
+    activeTracker = null;
+    candidate = null;
+    pendingNewOnset = false;
+    lastOnsetTimestamp = -Infinity;
+    unpitchedGapMs = 0;
     renderStaff();
   });
 
@@ -105,7 +188,6 @@ export function createNoteHistory() {
     if (clefMode === 'bass' || clefMode === 'treble') return clefMode;
     if (entries.length === 0) return 'bass';
     const avgMidi = entries.reduce((sum, e) => sum + e.midi, 0) / entries.length;
-    // Ab ca. E4 (MIDI 64) automatisch Violinschlüssel, darunter Bassschlüssel
     return avgMidi >= 62 ? 'treble' : 'bass';
   }
 
@@ -115,11 +197,10 @@ export function createNoteHistory() {
     const activeClef = chooseActiveClef();
     const bottomLineStep = CLEF_BOTTOM_STEP[activeClef];
 
-    // Geometrie des Notensystems
-    const lineGap = 14;          // Abstand zwischen zwei Notenlinien
-    const halfStepPx = lineGap / 2; // 7px pro diatonischer Stufe (Linie -> Zwischenraum)
-    const topLineY = 58;         // Y-Position der obersten (5.) Notenlinie
-    const bottomLineY = topLineY + 4 * lineGap; // Y-Position der untersten (1.) Linie = 114
+    const lineGap = 14;
+    const halfStepPx = lineGap / 2;
+    const topLineY = 58;
+    const bottomLineY = topLineY + 4 * lineGap;
     const svgHeight = 195;
     const clefAreaWidth = 74;
     const noteSpacing = 66;
@@ -132,7 +213,6 @@ export function createNoteHistory() {
       'aria-label': lang.historyTitle
     });
 
-    // 5 durchgehende Notenlinien zeichnen
     for (let i = 0; i < 5; i++) {
       const y = topLineY + i * lineGap;
       svg.appendChild(svgEl('line', {
@@ -144,7 +224,6 @@ export function createNoteHistory() {
       }));
     }
 
-    // Taktstrich links & rechts
     svg.appendChild(svgEl('line', {
       x1: 14, y1: topLineY, x2: 14, y2: bottomLineY, class: 'staff__barline'
     }));
@@ -152,9 +231,7 @@ export function createNoteHistory() {
       x1: svgWidth - 14, y1: topLineY, x2: svgWidth - 14, y2: bottomLineY, class: 'staff__barline'
     }));
 
-    // Notenschlüssel zeichnen (echte Musik-Glyphen + sauber skaliert)
     if (activeClef === 'bass') {
-      // F-Linie ist die 4. Linie von unten (topLineY + lineGap)
       svg.appendChild(svgEl('text', {
         x: 22,
         y: topLineY + 3.15 * lineGap,
@@ -168,7 +245,6 @@ export function createNoteHistory() {
       }, '𝄞'));
     }
 
-    // Gespielte Noten rendern
     entries.forEach((item, idx) => {
       const x = clefAreaWidth + 28 + idx * noteSpacing;
       const offsetSteps = item.diatonicStep - bottomLineStep;
@@ -179,7 +255,6 @@ export function createNoteHistory() {
         class: `staff__note staff__note--${item.state}${isLatest ? ' is-latest' : ''}`
       });
 
-      // Hilfslinien UNTER dem System (offsetSteps <= -2: -2, -4, -6 ...)
       if (offsetSteps <= -2) {
         for (let s = -2; s >= offsetSteps; s -= 2) {
           const ly = bottomLineY - s * halfStepPx;
@@ -189,7 +264,6 @@ export function createNoteHistory() {
         }
       }
 
-      // Hilfslinien ÜBER dem System (5. Linie ist offsetSteps = 8 -> ab 10, 12 ...)
       if (offsetSteps >= 10) {
         for (let s = 10; s <= offsetSteps; s += 2) {
           const ly = bottomLineY - s * halfStepPx;
@@ -199,7 +273,6 @@ export function createNoteHistory() {
         }
       }
 
-      // Vorzeichen (#) links neben dem Notenkopf
       if (item.isSharp) {
         group.appendChild(svgEl('text', {
           x: x - 21,
@@ -208,7 +281,6 @@ export function createNoteHistory() {
         }, '♯'));
       }
 
-      // Notenhals (ab Mittellinie offsetSteps >= 4 nach unten, sonst nach oben)
       const stemDown = offsetSteps >= 4;
       const stemX = stemDown ? x - 7.5 : x + 7.5;
       const stemY2 = stemDown ? y + 36 : y - 36;
@@ -216,7 +288,6 @@ export function createNoteHistory() {
         x1: stemX, y1: y, x2: stemX, y2: stemY2, class: 'staff__stem'
       }));
 
-      // Schräger ovaler Notenkopf
       group.appendChild(svgEl('ellipse', {
         cx: x,
         cy: y,
@@ -226,7 +297,6 @@ export function createNoteHistory() {
         class: 'staff__head'
       }));
 
-      // Fingersatz über/unter der Note (0 = leere Saite, 1-4 Finger)
       if (item.finger != null) {
         const fingerLabel = item.finger === 0 ? '0' : String(item.finger);
         group.appendChild(svgEl('text', {
@@ -237,14 +307,12 @@ export function createNoteHistory() {
         }, fingerLabel));
       }
 
-      // Notenname + Saite & Cent-Abweichung unten drunter
-      const labelText = `${item.displayName}`;
       group.appendChild(svgEl('text', {
         x,
         y: svgHeight - 26,
         'text-anchor': 'middle',
         class: 'staff__label'
-      }, labelText));
+      }, `${item.displayName}`));
 
       const centsSign = item.cents > 0 ? `+${item.cents}` : `${item.cents}`;
       const metaParts = [];
@@ -262,70 +330,204 @@ export function createNoteHistory() {
     });
 
     staffWrap.replaceChildren(svg);
-    // Bei vielen Noten automatisch nach rechts zur neuesten Note scrollen
     staffWrap.scrollLeft = staffWrap.scrollWidth;
+  }
+
+  /**
+   * Normiert frame.timestamp / note.timestamp zuverlässig auf Millisekunden!
+   * Ursache des vorherigen Bugs: performance.now() liefert z. B. 15000 (ms), was < 1e6 ist
+   * und fälschlich mit 1000 multipliziert wurde -> jedes 10ms-Frame-Delta wurde zu 10000ms (> 95ms),
+   * sodass der Kandidat bei JEDEM Frame zurückgesetzt wurde!
+   */
+  function resolveTimestampMs(ts, isFrameTick = false) {
+    if (!Number.isFinite(ts) || ts <= 0) {
+      return performance.now();
+    }
+
+    // Epoch-Timestamps (Date.now() > 1e11) sind garantiert bereits Millisekunden
+    if (ts > 1e9) {
+      timestampUnitScale = 1;
+      return ts;
+    }
+
+    if (isFrameTick) {
+      if (prevRawTimestamp != null) {
+        const rawDelta = ts - prevRawTimestamp;
+        if (rawDelta < -0.5) {
+          // Stream/WAV wurde neu gestartet -> Einheit neu bestimmen
+          timestampUnitScale = null;
+        } else if (timestampUnitScale == null && rawDelta > 0) {
+          // Ein Audio-Hop dauert ~10.7ms (= 0.0107s).
+          // Ist rawDelta < 0.5, liefert die Engine Sekunden (currentTime); sonst Millisekunden (performance.now()).
+          timestampUnitScale = rawDelta < 0.5 ? 1000 : 1;
+        }
+      }
+      prevRawTimestamp = ts;
+    }
+
+    const scale = timestampUnitScale ?? 1;
+    return ts * scale;
+  }
+
+  function updateTrackerWithSample(tracker, note, rawCents, rms, tsMs) {
+    tracker.lastTimeMs = tsMs;
+    tracker.frameCount += 1;
+    if (rms > tracker.peakRms) tracker.peakRms = rms;
+    tracker.samples.push({
+      cents: rawCents,
+      rms,
+      confidence: note.confidence ?? 0.9
+    });
+
+    if (rms >= tracker.peakRms * 0.65) {
+      if (note.finger != null) tracker.entry.finger = note.finger;
+      const sLabel = formatStringLabel(note);
+      if (sLabel) tracker.entry.stringLabel = sLabel;
+    }
+
+    const stableCents = computeStableCoreCents(tracker.samples, tracker.peakRms);
+    tracker.entry.cents = stableCents;
+    tracker.entry.state = classifyIntonation(stableCents);
   }
 
   function onPitchFrame(frame) {
     if (!frame) return;
-    const now = performance.now();
-    if (frame.isNewOnset && (now - lastOnsetAcceptedAt) > ONSET_COOLDOWN_MS) {
+    const tsMs = resolveTimestampMs(frame.timestamp, true);
+    const dt = lastFrameTimestamp != null && tsMs >= lastFrameTimestamp
+      ? Math.min(50, tsMs - lastFrameTimestamp)
+      : 10.7;
+    lastFrameTimestamp = tsMs;
+    latestFrameRms = Number.isFinite(frame.rmsVolume) ? frame.rmsVolume : 0;
+
+    // Zeitachsen-Reset bei neuem WAV-Start oder Re-Start
+    if ((activeTracker && tsMs + 50 < activeTracker.lastTimeMs) ||
+        (candidate && tsMs + 50 < candidate.lastTimeMs)) {
+      activeTracker = null;
+      candidate = null;
+      pendingNewOnset = false;
+      lastOnsetTimestamp = -Infinity;
+      unpitchedGapMs = 0;
+    }
+
+    const isPitched = frame.frequency > 0 && (frame.clarity ?? 0) >= 0.78;
+    if (!isPitched) {
+      unpitchedGapMs += dt;
+      if (candidate && unpitchedGapMs > CANDIDATE_MAX_GAP_MS) {
+        candidate = null;
+      }
+      if (unpitchedGapMs >= PAUSE_RESET_MS) {
+        activeTracker = null;
+      }
+      return;
+    }
+
+    unpitchedGapMs = 0;
+
+    if (frame.isNewOnset && (tsMs - lastOnsetTimestamp) >= MIN_BOW_STROKE_MS) {
       pendingNewOnset = true;
-      lastOnsetAcceptedAt = now;
+      lastOnsetTimestamp = tsMs;
     }
   }
 
   function onNote(note) {
     if (!note || (note.confidence != null && note.confidence < 0.45)) return;
 
-    const now = performance.now();
+    const tsMs = resolveTimestampMs(note.timestamp, false);
     const { midi, diatonicStep, isSharp } = resolveMidiAndPitch(note);
-    const cents = Math.round(note.centsDeviation ?? note.cents ?? 0);
-    const state = classifyIntonation(cents);
+    const rawCents = Number(note.centsDeviation ?? note.cents ?? 0);
+    const rms = Number.isFinite(note.rmsVolume) ? note.rmsVolume : latestFrameRms;
 
-    const octave = Number.isFinite(note.octave) ? note.octave : (Math.floor(midi / 12) - 1);
-    const rawName = String(note.noteName || '').replace(/[0-9-]/g, '');
-    const displayName = `${rawName || 'C'}${octave}`;
-
-    let stringLabel = '';
-    if (note.instrumentId === 'cello' && note.stringIndex) {
-      const sName = STRING_NAMES_CELLO[note.stringIndex];
-      stringLabel = sName ? `${sName}-${lang.string || 'Saite'}` : `S${note.stringIndex}`;
-    } else if (note.stringIndex != null) {
-      stringLabel = `S${note.stringIndex}`;
+    if (note.isNewOnset && (tsMs - lastOnsetTimestamp) >= MIN_BOW_STROKE_MS) {
+      pendingNewOnset = true;
+      lastOnsetTimestamp = tsMs;
     }
 
-    const gapExceeded = (now - lastNoteTime) > PAUSE_RESET_MS;
-    const isNewEntry = entries.length === 0 || midi !== lastMidi || gapExceeded || pendingNewOnset;
+    // 1. Gehaltene bestätigte Note aktualisieren
+    if (activeTracker && midi === activeTracker.midi) {
+      const gapMs = tsMs - activeTracker.lastTimeMs;
+      const strokeAgeMs = tsMs - activeTracker.startTimeMs;
+      const shouldSplitSameMidi =
+        gapMs > PAUSE_RESET_MS ||
+        (pendingNewOnset && strokeAgeMs >= MIN_BOW_STROKE_MS);
 
-    const record = {
-      midi,
-      diatonicStep,
-      isSharp,
-      cents,
-      state,
-      displayName,
-      finger: note.finger,
-      stringLabel
-    };
+      if (!shouldSplitSameMidi) {
+        candidate = null;
+        pendingNewOnset = false;
+        updateTrackerWithSample(activeTracker, note, rawCents, rms, tsMs);
+        renderStaff();
+        return;
+      }
+    }
 
-    if (isNewEntry) {
-      entries.push(record);
+    // 2. Neuen Kandidaten anlegen oder fortführen (überbrückt bis zu 95ms Clarity-Dip wie bei G2)
+    if (!candidate || candidate.midi !== midi || (tsMs - candidate.lastTimeMs) > CANDIDATE_MAX_GAP_MS) {
+      const octave = Number.isFinite(note.octave) ? note.octave : (Math.floor(midi / 12) - 1);
+      const rawName = String(note.noteName || '').replace(/[0-9-]/g, '');
+      candidate = {
+        midi,
+        diatonicStep,
+        isSharp,
+        displayName: `${rawName || 'C'}${octave}`,
+        finger: note.finger,
+        stringLabel: formatStringLabel(note),
+        startTimeMs: tsMs,
+        lastTimeMs: tsMs,
+        frameCount: 1,
+        peakRms: rms,
+        samples: [{ cents: rawCents, rms, confidence: note.confidence ?? 0.9 }]
+      };
+      return;
+    }
+
+    candidate.lastTimeMs = tsMs;
+    candidate.frameCount += 1;
+    if (rms > candidate.peakRms) candidate.peakRms = rms;
+    candidate.samples.push({ cents: rawCents, rms, confidence: note.confidence ?? 0.9 });
+
+    if (rms >= candidate.peakRms * 0.65) {
+      if (note.finger != null) candidate.finger = note.finger;
+      const sLabel = formatStringLabel(note);
+      if (sLabel) candidate.stringLabel = sLabel;
+    }
+
+    const durationMs = candidate.lastTimeMs - candidate.startTimeMs;
+    const hasEnoughRms = candidate.peakRms === 0 || candidate.peakRms >= MIN_NOTE_PEAK_RMS;
+
+    // 3. Kandidat hat Mindestdauer, Frame-Stabilität und Pegel erreicht -> ins Notensystem pushen!
+    if (
+      durationMs >= MIN_CONFIRM_MS &&
+      candidate.frameCount >= MIN_CONFIRM_FRAMES &&
+      hasEnoughRms
+    ) {
+      const initialCents = computeStableCoreCents(candidate.samples, candidate.peakRms);
+      const entry = {
+        midi: candidate.midi,
+        diatonicStep: candidate.diatonicStep,
+        isSharp: candidate.isSharp,
+        cents: initialCents,
+        state: classifyIntonation(initialCents),
+        displayName: candidate.displayName,
+        finger: candidate.finger,
+        stringLabel: candidate.stringLabel
+      };
+
+      entries.push(entry);
       if (entries.length > MAX_NOTES) entries.shift();
-      pendingNewOnset = false;
-    } else {
-      // Gehaltener Ton: Letzten Notenkopf sanft aktualisieren (verhindert Spam)
-      const last = entries[entries.length - 1];
-      const smoothedCents = Math.round(last.cents * 0.6 + cents * 0.4);
-      last.cents = smoothedCents;
-      last.state = classifyIntonation(smoothedCents);
-      if (note.finger != null) last.finger = note.finger;
-      if (stringLabel) last.stringLabel = stringLabel;
-    }
 
-    lastMidi = midi;
-    lastNoteTime = now;
-    renderStaff();
+      activeTracker = {
+        midi: candidate.midi,
+        startTimeMs: candidate.startTimeMs,
+        lastTimeMs: candidate.lastTimeMs,
+        frameCount: candidate.frameCount,
+        peakRms: candidate.peakRms,
+        samples: candidate.samples,
+        entry
+      };
+
+      candidate = null;
+      pendingNewOnset = false;
+      renderStaff();
+    }
   }
 
   renderStaff();

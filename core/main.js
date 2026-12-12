@@ -1,7 +1,7 @@
 import { appState, EVENTS } from './appState.js';
 import {
   startPitchEngine, stopPitchEngine, configurePreFilters, setMicGain,
-  suppressPitchForMs, calibrateNoiseFloor, computeOptimalGain
+  suppressPitchForMs, calibrateNoiseFloor, computeOptimalGain, isWavEmulationActive
 } from '../shared/audio/pitchEngine.js';
 import { initSound, getAudioContext } from '../sound/index.js';
 import { celloProfile, createCelloAnalyzer } from '../instruments/cello/celloProfile.js';
@@ -13,7 +13,7 @@ initLastPlayedExport();
 
 /**
  * System-Integration (ohne UI-Code).
- * Datenfluss: Mikrofon -> PITCH_FRAME -> Instrumenten-Analyzer -> INSTRUMENT_NOTE (+ LESSON_FEEDBACK).
+ * Datenfluss: Mikrofon / WAV-Emulation -> PITCH_FRAME -> Instrumenten-Analyzer -> INSTRUMENT_NOTE (+ LESSON_FEEDBACK).
  * Der Cello-Analyzer abonniert PITCH_FRAME selbst und sendet INSTRUMENT_NOTE; main.js
  * verwaltet nur seinen Lebenszyklus (kein doppeltes Emittieren).
  */
@@ -27,7 +27,7 @@ let presetName = null; // null = Default-Preset des Instruments
 let refA4 = null;      // null = Default-A4 des Instruments
 
 /** Übergibt das Filter-Preset des aktiven Instruments an die Pitch-Engine. */
-function applyInstrumentPreset(id) {
+function applyInstrumentPreset(id, { skipMicGain = false } = {}) {
   const profile = INSTRUMENTS[id].profile;
   const presets = profile.filterPresets;
   if (!presets) return;
@@ -35,7 +35,7 @@ function applyInstrumentPreset(id) {
   if (!preset) return;
   const { hpFreq, shelfFreq, shelfGain, lpFreq, yinThreshold, onsetMaxDiff, historySize, micGain } = preset;
   configurePreFilters({ hpFreq, shelfFreq, shelfGain, lpFreq, yinThreshold, onsetMaxDiff, historySize });
-  if (Number.isFinite(micGain)) setMicGain(micGain);
+  if (!skipMicGain && Number.isFinite(micGain)) setMicGain(micGain);
 }
 
 let activeId = 'cello';
@@ -44,13 +44,29 @@ let disposeSound = null;
 let running = false;
 let lastAudioState = { status: 'off', timestamp: 0 };
 
-appState.on(EVENTS.AUDIO_STATE, (s) => { lastAudioState = s; });
-
-function attachInstrument(id) {
+function attachInstrument(id, opts = {}) {
   analyzer?.dispose();
   analyzer = INSTRUMENTS[id].createAnalyzer(refA4 != null ? { a4: refA4 } : {});
-  applyInstrumentPreset(id);
+  applyInstrumentPreset(id, opts);
 }
+
+// Reagiert sowohl auf Mikrofon-Start als auch auf direkten WAV-Import (ohne vorherigen Mic-Start)
+appState.on(EVENTS.AUDIO_STATE, (s) => {
+  lastAudioState = s;
+  if (s.status === 'on') {
+    running = true;
+    disposeSound ??= initSound();
+    if (!analyzer) {
+      attachInstrument(activeId, { skipMicGain: s.mode === 'wav' || isWavEmulationActive() });
+    }
+  } else if (s.status === 'off' || s.status === 'error') {
+    running = false;
+    if (analyzer) {
+      analyzer.dispose();
+      analyzer = null;
+    }
+  }
+});
 
 /**
  * Startet Mikrofon, AudioContext und Analyse.
@@ -58,7 +74,7 @@ function attachInstrument(id) {
  * @returns {Promise<boolean>} true, wenn das Mikrofon läuft.
  */
 export async function startAudioSession() {
-  if (running) return true;
+  if (running && !isWavEmulationActive()) return true;
   getAudioContext(); // Ausgabe-Context innerhalb der Geste anlegen/resumen
   disposeSound ??= initSound();
   attachInstrument(activeId); // setzt auch das Filter-Preset (vor dem Start)
@@ -68,7 +84,7 @@ export async function startAudioSession() {
   return running;
 }
 
-/** Stoppt Mikrofon und Analyse. */
+/** Stoppt Mikrofon / WAV-Emulation und Analyse. */
 export async function stopAudioSession() {
   analyzer?.dispose();
   analyzer = null;
@@ -95,7 +111,7 @@ export function listInstruments() { return Object.keys(INSTRUMENTS); }
 export function setActiveInstrument(id) {
   if (!INSTRUMENTS[id]) return false;
   activeId = id;
-  if (running) attachInstrument(id);
+  if (running) attachInstrument(id, { skipMicGain: isWavEmulationActive() });
   return true;
 }
 
@@ -113,7 +129,7 @@ export function setReferencePitch(a4) {
 export function setFilterPreset(name) {
   if (!getActiveInstrument().profile.filterPresets?.[name]) return false;
   presetName = name;
-  applyInstrumentPreset(activeId);
+  applyInstrumentPreset(activeId, { skipMicGain: isWavEmulationActive() });
   return true;
 }
 
